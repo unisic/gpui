@@ -398,6 +398,27 @@ impl Path {
         }
     }
 
+    /// This path with every point at `p * scale + translate`.
+    pub(crate) fn transformed(&self, scale: f32, translate: Point<Pixels>) -> Self {
+        let moved = |p: Point<f32>| point(p.x * scale + translate.x.0, p.y * scale + translate.y.0);
+        // `a` and `b` are differences of points, so the translation leaves them alone.
+        let sized = |p: Point<f32>| point(p.x * scale, p.y * scale);
+        Self {
+            curves: self
+                .curves
+                .iter()
+                .map(|curve| PathCurve {
+                    p0: moved(curve.p0),
+                    p1: moved(curve.p1),
+                    a: sized(curve.a),
+                    b: sized(curve.b),
+                    ..*curve
+                })
+                .collect(),
+            even_odd: self.even_odd,
+        }
+    }
+
     pub(crate) fn even_odd(&self) -> bool {
         self.even_odd
     }

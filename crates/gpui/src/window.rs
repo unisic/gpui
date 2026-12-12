@@ -1928,26 +1928,40 @@ fn default_bounds(
 
 /// What [`Window::with_paint_scale`] does to everything painted inside it: `p * scale +
 /// translate`, clipped to the content mask that was in force where it began.
+///
+/// Edges and baselines are put on their device pixel before they are scaled, as they would be
+/// painted unscaled. Scaling the unsnapped layout instead lets a box on a half pixel lose one
+/// edge's inset to rounding, and moves its text a whole pixel for a fraction of one.
 #[derive(Clone, Copy)]
 struct PaintScale {
     scale: f32,
     translate: Point<Pixels>,
     mask: Bounds<Pixels>,
+    device: f32,
 }
 
 impl PaintScale {
-    fn point(&self, p: Point<Pixels>) -> Point<Pixels> {
+    fn raw(&self, p: Point<Pixels>) -> Point<Pixels> {
         point(
             p.x * self.scale + self.translate.x,
             p.y * self.scale + self.translate.y,
         )
     }
 
+    fn snap(&self, length: Pixels) -> Pixels {
+        px(round_to_device_pixel(length.0, self.device) / self.device)
+    }
+
+    /// For glyphs and rules: x keeps its subpixel position, y is snapped as it is unscaled.
+    fn point(&self, p: Point<Pixels>) -> Point<Pixels> {
+        self.raw(point(p.x, self.snap(p.y)))
+    }
+
     fn bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
-        Bounds {
-            origin: self.point(bounds.origin),
-            size: bounds.size.map(|length| length * self.scale),
-        }
+        Bounds::from_corners(
+            self.raw(bounds.origin.map(|c| self.snap(c))),
+            self.raw(bounds.bottom_right().map(|c| self.snap(c))),
+        )
     }
 }
 
@@ -5161,15 +5175,18 @@ impl Window {
         }
 
         let mask = self.paint_mask().bounds;
+        let device = self.scale_factor();
         let outer = self.paint_scale.unwrap_or(PaintScale {
             scale: 1.,
             translate: Point::default(),
             mask,
+            device,
         });
         let previous = self.paint_scale.replace(PaintScale {
             scale: outer.scale * scale,
-            translate: outer.point(origin.map(|c| c * (1. - scale))),
+            translate: outer.raw(origin.map(|c| c * (1. - scale))),
             mask,
+            device,
         });
         let result = f(self);
         self.paint_scale = previous;
@@ -12571,6 +12588,12 @@ mod inspector_tests {
                             });
                         });
                         window.paint_quad(crate::fill(square, crate::red()));
+                        // On half a device pixel: painted as 285..319, so it scales as that.
+                        let half = px(285. + 0.5 / window.scale_factor());
+                        let half = Bounds::new(point(px(0.), half), size(px(100.), px(34.)));
+                        window.with_paint_scale(0.96, point(px(50.), px(302.)), |window| {
+                            window.paint_quad(crate::fill(half, crate::red()));
+                        });
                     },
                 )
                 .size_full()
@@ -12589,6 +12612,9 @@ mod inspector_tests {
             assert_eq!(edges(&quads[0]), [25., 25., 75., 75.]);
             assert_eq!(edges(&quads[1]), [25., 25., 50., 50.]);
             assert_eq!(edges(&quads[2]), [0., 0., 100., 100.]);
+            let [_, top, _, bottom] = edges(&quads[3]);
+            assert_eq!(top - 285., 319. - bottom);
+            assert!(top > 285.);
         })
         .expect("draw window");
     }

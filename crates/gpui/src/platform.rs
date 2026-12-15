@@ -1442,6 +1442,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_native_titlebar_visibility(&self, _visible: bool) {}
     fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
     fn minimize(&self);
+    /// Keeps the window above the others, or lets it go. Nothing where the platform
+    /// gives a window no say in its stacking, as on Wayland.
+    fn set_keep_above(&self, _keep_above: bool) {}
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;

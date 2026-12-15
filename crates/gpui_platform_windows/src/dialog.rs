@@ -14,7 +14,7 @@ use futures::{
     future::{Either, select},
     lock::Mutex,
 };
-use gpui::{ForegroundExecutor, PathPromptOptions, PromptButton, PromptLevel};
+use gpui::{ForegroundExecutor, PathPromptFilter, PathPromptOptions, PromptButton, PromptLevel};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
@@ -252,11 +252,15 @@ pub(crate) fn prompt_for_new_path(
     executor: &ForegroundExecutor,
     directory: &Path,
     suggested_name: Option<&str>,
+    title: Option<&str>,
+    filters: &[PathPromptFilter],
 ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
     let directory = directory.to_owned();
     let suggested_name = suggested_name.map(str::to_owned);
+    let title = title.map(str::to_owned);
+    let filters = filters.to_vec();
     show_dialog(owner, executor, move |window| {
-        file_save_dialog(directory, suggested_name, window)
+        file_save_dialog(directory, suggested_name, title, &filters, window)
     })
 }
 
@@ -287,6 +291,13 @@ fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<V
             let prompt: &str = &prompt;
             folder_dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
         }
+        if let Some(title) = &options.title {
+            folder_dialog.SetTitle(&HSTRING::from(title.as_str()))?;
+        }
+        let filters = FilterSpecs::new(&options.filters);
+        if !filters.specs().is_empty() {
+            folder_dialog.SetFileTypes(&filters.specs())?;
+        }
 
         if let Err(error) = folder_dialog.Show(Some(window)) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
@@ -316,6 +327,46 @@ fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<V
     Ok(Some(paths))
 }
 
+/// File types in the form the shell dialogs take: the strings live as long as the specs point at them.
+struct FilterSpecs(Vec<(HSTRING, HSTRING)>);
+
+impl FilterSpecs {
+    fn new(filters: &[PathPromptFilter]) -> Self {
+        Self(
+            filters
+                .iter()
+                .map(|filter| {
+                    let patterns: Vec<&str> = filter
+                        .patterns
+                        .iter()
+                        .map(|pattern| {
+                            if pattern.as_ref() == "*" {
+                                "*.*"
+                            } else {
+                                pattern.as_ref()
+                            }
+                        })
+                        .collect();
+                    (
+                        HSTRING::from(filter.name.as_str()),
+                        HSTRING::from(patterns.join(";")),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn specs(&self) -> Vec<COMDLG_FILTERSPEC> {
+        self.0
+            .iter()
+            .map(|(name, spec)| COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name.as_ptr()),
+                pszSpec: PCWSTR(spec.as_ptr()),
+            })
+            .collect()
+    }
+}
+
 fn set_dialog_folder(dialog: &IFileDialog, directory: &Path) -> Result<()> {
     if !directory.as_os_str().is_empty()
         && let Some(full_path) = directory
@@ -341,6 +392,8 @@ fn set_dialog_folder(dialog: &IFileDialog, directory: &Path) -> Result<()> {
 fn file_save_dialog(
     directory: PathBuf,
     suggested_name: Option<String>,
+    title: Option<String>,
+    filters: &[PathPromptFilter],
     window: HWND,
 ) -> Result<Option<PathBuf>> {
     // SAFETY: show_dialog initialized the dialog thread's COM apartment.
@@ -365,13 +418,18 @@ fn file_save_dialog(
         }
     }
 
-    let filters = [COMDLG_FILTERSPEC {
+    let all = [COMDLG_FILTERSPEC {
         pszName: w!("All files"),
         pszSpec: w!("*.*"),
     }];
+    let filters = FilterSpecs::new(filters);
+    let specs = filters.specs();
     // SAFETY: The filters and owner live through Show. GetResult follows a successful Show.
     let item = unsafe {
-        dialog.SetFileTypes(&filters)?;
+        if let Some(title) = title {
+            dialog.SetTitle(&HSTRING::from(title))?;
+        }
+        dialog.SetFileTypes(if specs.is_empty() { &all } else { &specs })?;
         if let Err(error) = dialog.Show(Some(window)) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 return Ok(None);

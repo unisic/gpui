@@ -1447,7 +1447,7 @@ mod tests {
                 directories: true,
                 multiple: true,
                 starting_directory: Some(PathBuf::from("/projects")),
-                prompt: None,
+                ..Default::default()
             })
         });
         assert!(cx.platform().did_prompt_for_paths());
@@ -1474,8 +1474,7 @@ mod tests {
                 files: true,
                 directories: false,
                 multiple: false,
-                starting_directory: None,
-                prompt: None,
+                ..Default::default()
             })
         });
 

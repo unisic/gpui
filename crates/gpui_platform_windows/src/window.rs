@@ -998,6 +998,11 @@ impl PlatformWindow for WindowsWindow {
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_MINIMIZE).ok().log_err() };
     }
 
+    fn set_shown(&self, shown: bool) {
+        let command = if shown { SW_SHOWNA } else { SW_HIDE };
+        unsafe { ShowWindowAsync(self.inner.hwnd, command).ok().log_err() };
+    }
+
     fn set_keep_above(&self, keep_above: bool) {
         let above = if keep_above {
             HWND_TOPMOST

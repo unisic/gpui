@@ -1384,6 +1384,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Keeps the window above the others, or lets it go. Nothing where the platform
     /// gives a window no say in its stacking, as on Wayland.
     fn set_keep_above(&self, _keep_above: bool) {}
+    /// Takes the window off the screen and out of the task bar, or puts it back without
+    /// asking for focus. Nothing where the platform has no implementation.
+    fn set_shown(&self, _shown: bool) {}
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;

@@ -100,6 +100,18 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+/// Where a toplevel that `set_shown` hides stands with the compositor.
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Yes,
+    /// Unmapped by a commit with no buffer; the next commit asks for a configure.
+    Unmapped,
+    /// Hidden while that configure, or a new window's first, was still to come.
+    Waiting,
+    /// Hidden with that configure taken: only the first frame is held back.
+    Configured,
+}
+
 pub(super) struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
@@ -108,6 +120,9 @@ pub(super) struct WaylandWindowState {
     children: FxHashMap<ObjectId, bool>,
     pub(super) surface: wl_surface::WlSurface,
     app_id: Option<String>,
+    title: Option<String>,
+    min_size: Option<Size<Pixels>>,
+    shown: Shown,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
@@ -646,6 +661,10 @@ impl WaylandWindowState {
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
+        let title = options
+            .titlebar
+            .and_then(|titlebar| titlebar.title)
+            .map(|title| title.to_string());
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
@@ -661,6 +680,9 @@ impl WaylandWindowState {
             children: FxHashMap::default(),
             surface,
             app_id: options.app_id,
+            title,
+            min_size: options.window_min_size,
+            shown: Shown::Yes,
             kde_blur: None,
             background_effects: None,
             viewport,
@@ -1115,6 +1137,11 @@ impl WaylandWindowStatePtr {
         if let xdg_surface::Event::Configure { serial } = event {
             {
                 let mut state = self.state.borrow_mut();
+                // Sent before the compositor saw the unmap: what it configures is gone.
+                if state.shown == Shown::Unmapped {
+                    state.in_progress_configure = None;
+                    return;
+                }
                 if let Some(window_controls) = state.in_progress_window_controls.take() {
                     state.window_controls = window_controls;
 
@@ -1185,7 +1212,7 @@ impl WaylandWindowStatePtr {
                     }
                 }
             }
-            let state = self.state.borrow_mut();
+            let mut state = self.state.borrow_mut();
             state.surface_state.ack_configure(serial);
 
             let window_geometry = inset_by_tiling(
@@ -1204,7 +1231,15 @@ impl WaylandWindowStatePtr {
             );
 
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
+            // A frame drawn now would map the hidden surface; showing it draws it.
+            let hidden = state.shown != Shown::Yes;
+            if hidden {
+                state.shown = Shown::Configured;
+            }
             update_window(state);
+            if hidden {
+                return;
+            }
             if initial_configure {
                 self.frame(None, FrameRequestSource::NativeCallback);
             } else {
@@ -1923,9 +1958,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let mut state = self.borrow_mut();
+        if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_title(title.to_string());
         }
+        state.title = Some(title.to_owned());
     }
 
     fn set_app_id(&mut self, app_id: &str) {
@@ -1963,6 +2000,64 @@ impl PlatformWindow for WaylandWindow {
     fn minimize(&self) {
         if let Some(toplevel) = self.borrow().surface_state.toplevel() {
             toplevel.set_minimized();
+        }
+    }
+
+    fn set_shown(&self, shown: bool) {
+        let mut state = self.borrow_mut();
+        if (state.shown == Shown::Yes) == shown {
+            return;
+        }
+        let Some(toplevel) = state.surface_state.toplevel().cloned() else {
+            return;
+        };
+        if !shown {
+            // Before its first configure a surface is not mapped yet.
+            if !self.0.is_configured() {
+                state.shown = Shown::Waiting;
+                return;
+            }
+            // A toplevel is unmapped by a commit with no buffer, and is then as new: it
+            // draws again only after the configure that follows the next commit.
+            state.shown = Shown::Unmapped;
+            state.pending_frame_callback = None;
+            state.surface.attach(None, 0, 0);
+            state.surface.commit();
+            drop(state);
+            self.0.frame_loop.set(FrameLoop::Unconfigured);
+            return;
+        }
+        let was = std::mem::replace(&mut state.shown, Shown::Yes);
+        if was == Shown::Configured {
+            drop(state);
+            self.0.frame(None, FrameRequestSource::NativeCallback);
+        } else if was == Shown::Unmapped {
+            // Unmapping dropped everything the toplevel was told, so it is told again;
+            // the configure this commit asks for starts the frame loop as the first did.
+            // ponytail: a configure sent before the unmap and read after this passes for
+            // that one; sync with the compositor here if a hide is ever undone at once.
+            if let Some(title) = state.title.clone() {
+                toplevel.set_title(title);
+            }
+            if let Some(app_id) = state.app_id.clone() {
+                toplevel.set_app_id(app_id);
+            }
+            if let Some(size) = state.min_size {
+                toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            }
+            if let Some(renderer) = state.renderer.as_ref() {
+                let max_texture_size = renderer.max_texture_size() as i32;
+                toplevel.set_max_size(max_texture_size, max_texture_size);
+            }
+            if let Some(decoration) = state.surface_state.decoration() {
+                decoration.set_mode(state.decorations.to_xdg());
+            }
+            if state.fullscreen {
+                toplevel.set_fullscreen(None);
+            } else if state.maximized {
+                toplevel.set_maximized();
+            }
+            state.surface.commit();
         }
     }
 
@@ -2195,8 +2290,11 @@ impl PlatformWindow for WaylandWindow {
 
         // Commit so the new input region applies immediately. Otherwise it
         // waits for the next frame, which could be the very click we want to
-        // allow passing through.
-        state.surface.commit();
+        // allow passing through. A hidden surface takes it with the commit that
+        // shows it: one before that would ask for its configure too early.
+        if state.shown == Shown::Yes {
+            state.surface.commit();
+        }
     }
 
     fn window_decorations(&self) -> Decorations {

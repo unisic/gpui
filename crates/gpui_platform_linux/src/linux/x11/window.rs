@@ -18,7 +18,7 @@ use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
     errors::ConnectionError,
-    properties::{WmHints, WmSizeHints},
+    properties::{WmHints, WmSizeHints, WmSizeHintsSpecification},
     protocol::{
         sync,
         xinput::{self, ConnectionExt as _},
@@ -1838,6 +1838,61 @@ impl PlatformWindow for X11Window {
             WmHintPropertyState::Toggle,
             state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
             state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+        )
+        .log_err();
+    }
+
+    fn set_shown(&self, shown: bool) {
+        if shown {
+            // A window mapped again is placed as a new one, so the hints name the place
+            // it was left at when its frame was taken away.
+            let xcb = &*self.0.xcb;
+            let place = get_reply(
+                || "X11 GetGeometry failed.",
+                xcb.get_geometry(self.0.x_window),
+            )
+            .log_err();
+            let hints = WmSizeHints::get_normal_hints(xcb, self.0.x_window)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok().flatten());
+            if let Some((place, mut hints)) = place.zip(hints) {
+                hints.position = Some((
+                    WmSizeHintsSpecification::UserSpecified,
+                    place.x.into(),
+                    place.y.into(),
+                ));
+                check_reply(
+                    || "X11 change of WM_SIZE_HINTS failed.",
+                    hints.set_normal_hints(xcb, self.0.x_window),
+                )
+                .log_err();
+            }
+            check_reply(|| "X11 MapWindow failed.", xcb.map_window(self.0.x_window)).log_err();
+            return;
+        }
+        // ICCCM 4.1.4: the unmap withdraws the window, and the synthetic notify does
+        // it for a window manager that missed the real one.
+        let state = self.0.state.borrow();
+        check_reply(
+            || "X11 UnmapWindow failed.",
+            self.0.xcb.unmap_window(self.0.x_window),
+        )
+        .log_err();
+        let event = xproto::UnmapNotifyEvent {
+            response_type: xproto::UNMAP_NOTIFY_EVENT,
+            sequence: 0,
+            event: state.x_root_window,
+            window: self.0.x_window,
+            from_configure: false,
+        };
+        check_reply(
+            || "X11 SendEvent to withdraw a window failed.",
+            self.0.xcb.send_event(
+                false,
+                state.x_root_window,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            ),
         )
         .log_err();
     }

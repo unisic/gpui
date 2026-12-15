@@ -7476,6 +7476,12 @@ impl Window {
         self.platform_window.set_keep_above(keep_above);
     }
 
+    /// Take the current window off the screen and out of the task bar, or put it back
+    /// without asking for focus. Wayland (a toplevel only), X11 and Windows.
+    pub fn set_shown(&self, shown: bool) {
+        self.platform_window.set_shown(shown);
+    }
+
     /// Toggle full screen status on the current window at the platform level.
     pub fn toggle_fullscreen(&self) {
         self.platform_window.toggle_fullscreen();

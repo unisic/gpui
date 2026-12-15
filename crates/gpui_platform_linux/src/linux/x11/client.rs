@@ -10,9 +10,7 @@ use gpui_util::{
     ResultExt as _,
     collections::{FxHashMap, FxHashSet},
 };
-use http_client::Url;
 use log::Level;
-use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
     collections::BTreeMap,
@@ -50,6 +48,7 @@ use super::{
     pressed_button_from_mask, xcb_flush,
 };
 
+use crate::linux::platform::uri_list_drop;
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
@@ -159,6 +158,11 @@ pub struct Xdnd {
     drag_type: u32,
     retrieved: bool,
     position: Point<Pixels>,
+    /// The payload so far while its source sends it in INCR pieces.
+    incr: Option<Vec<u8>>,
+    /// The INCR payload passed `MAX_EXTERNAL_IMAGE_BYTES`: its pieces are still taken so the
+    /// source can finish, and then thrown away.
+    incr_refused: bool,
 }
 
 #[derive(Debug)]
@@ -940,10 +944,8 @@ impl X11Client {
                             state.xdnd_state.other_window,
                         );
                     } else {
-                        if let Some(atom) = [arg2, arg3, arg4]
-                            .into_iter()
-                            .find(|atom| xdnd_is_atom_supported(*atom, &state.atoms))
-                        {
+                        let atom = xdnd_pick_atom(&[arg2, arg3, arg4], &state.atoms);
+                        if atom != 0 {
                             state.xdnd_state.drag_type = atom;
                         }
                     }
@@ -1004,7 +1006,7 @@ impl X11Client {
             }
             Event::SelectionNotify(event) => {
                 let window = self.get_window(event.requestor)?;
-                let state = self.0.borrow_mut();
+                let mut state = self.0.borrow_mut();
                 let reply = get_reply(
                     || "Failed to get XDND_DATA",
                     state.xcb_connection.get_property(
@@ -1013,32 +1015,30 @@ impl X11Client {
                         state.atoms.XDND_DATA,
                         AtomEnum::ANY,
                         0,
-                        1024,
+                        XDND_DATA_LONGS,
                     ),
                 )
                 .log_err();
                 let Some(reply) = reply else {
                     return Some(());
                 };
-                if let Ok(file_list) = str::from_utf8(&reply.value) {
-                    let paths: SmallVec<[_; 2]> = file_list
-                        .lines()
-                        .filter_map(|path| Url::parse(path).log_err())
-                        .filter_map(|url| match url.to_file_path() {
-                            Ok(url) => Some(url),
-                            Err(()) => {
-                                log::error!("Failed turn {url:?} into a file path");
-                                None
-                            }
-                        })
-                        .collect();
-                    let input = PlatformInput::FileDrop(FileDropEvent::Entered {
-                        position: state.xdnd_state.position,
-                        paths: gpui::ExternalPaths(paths),
-                    });
-                    drop(state);
-                    window.handle_input(input);
-                    self.0.borrow_mut().xdnd_state.retrieved = true;
+                state.xdnd_state.retrieved = true;
+                if reply.type_ == state.atoms.INCR {
+                    // Deleting the property asks the source for the first piece.
+                    state.xdnd_state.incr = Some(Vec::new());
+                    check_reply(
+                        || "Failed to delete XDND_DATA",
+                        state
+                            .xcb_connection
+                            .delete_property(event.requestor, state.atoms.XDND_DATA),
+                    )
+                    .log_err();
+                    return Some(());
+                }
+                let input = xdnd_entered(&state, &reply.value);
+                drop(state);
+                if let Some(input) = input {
+                    window.handle_input(PlatformInput::FileDrop(input));
                 }
             }
             Event::ConfigureNotify(event) => {
@@ -1060,6 +1060,46 @@ impl X11Client {
             }
             Event::PropertyNotify(event) => {
                 let window = self.get_window(event.window)?;
+                let mut state = self.0.borrow_mut();
+                if event.atom == state.atoms.XDND_DATA
+                    && event.state == xproto::Property::NEW_VALUE
+                    && state.xdnd_state.incr.is_some()
+                {
+                    let piece = get_reply(
+                        || "Failed to get XDND_DATA",
+                        state.xcb_connection.get_property(
+                            true,
+                            event.window,
+                            state.atoms.XDND_DATA,
+                            AtomEnum::ANY,
+                            0,
+                            XDND_DATA_LONGS,
+                        ),
+                    )
+                    .log_err()?
+                    .value;
+                    let xdnd = &mut state.xdnd_state;
+                    let so_far = xdnd.incr.as_mut()?;
+                    if !piece.is_empty() {
+                        if so_far.len() + piece.len() > gpui::MAX_EXTERNAL_IMAGE_BYTES {
+                            xdnd.incr_refused = true;
+                            so_far.clear();
+                        } else if !xdnd.incr_refused {
+                            so_far.extend_from_slice(&piece);
+                        }
+                        return Some(());
+                    }
+                    let payload = xdnd.incr.take()?;
+                    let input = (!xdnd.incr_refused)
+                        .then(|| xdnd_entered(&state, &payload))
+                        .flatten();
+                    drop(state);
+                    if let Some(input) = input {
+                        window.handle_input(PlatformInput::FileDrop(input));
+                    }
+                    return Some(());
+                }
+                drop(state);
                 window
                     .property_notify(event)
                     .context("X11: Failed to handle property notify")
@@ -2388,6 +2428,55 @@ fn xdnd_is_atom_supported(atom: u32, atoms: &XcbAtoms) -> bool {
         || atom == atoms.TextUriList
 }
 
+/// The most 4-byte units of a dragged payload read in one go.
+const XDND_DATA_LONGS: u32 = (gpui::MAX_EXTERNAL_IMAGE_BYTES / 4) as u32;
+
+fn xdnd_image_atoms(atoms: &XcbAtoms) -> [u32; 6] {
+    [
+        atoms.IMAGE_PNG,
+        atoms.IMAGE_JPEG,
+        atoms.IMAGE_WEBP,
+        atoms.IMAGE_BMP,
+        atoms.IMAGE_TIFF,
+        atoms.IMAGE_GIF,
+    ]
+}
+
+/// The type to read a drag as: its uri list, else the pixels it offers, else its text.
+fn xdnd_pick_atom(offered: &[u32], atoms: &XcbAtoms) -> u32 {
+    if offered.contains(&atoms.TextUriList) {
+        return atoms.TextUriList;
+    }
+    xdnd_image_atoms(atoms)
+        .into_iter()
+        .find(|atom| offered.contains(atom))
+        .or_else(|| {
+            offered
+                .iter()
+                .copied()
+                .find(|atom| xdnd_is_atom_supported(*atom, atoms))
+        })
+        .unwrap_or(0)
+}
+
+/// The drag `payload` starts, read as the type picked on XdndEnter.
+fn xdnd_entered(state: &X11ClientState, payload: &[u8]) -> Option<FileDropEvent> {
+    let position = state.xdnd_state.position;
+    if xdnd_image_atoms(&state.atoms).contains(&state.xdnd_state.drag_type) {
+        return (!payload.is_empty()).then(|| FileDropEvent::EnteredData {
+            position,
+            data: gpui::ExternalData::Image(payload.into()),
+        });
+    }
+    let text = str::from_utf8(payload).ok()?;
+    Some(
+        uri_list_drop(text, position).unwrap_or(FileDropEvent::Entered {
+            position,
+            paths: gpui::ExternalPaths::default(),
+        }),
+    )
+}
+
 fn xdnd_get_supported_atom(
     xcb_connection: &XCBConnection,
     supported_atoms: &XcbAtoms,
@@ -2407,11 +2496,7 @@ fn xdnd_get_supported_atom(
     .log_with_level(Level::Warn)
         && let Some(atoms) = reply.value32()
     {
-        for atom in atoms {
-            if xdnd_is_atom_supported(atom, supported_atoms) {
-                return atom;
-            }
-        }
+        return xdnd_pick_atom(&atoms.collect::<Vec<_>>(), supported_atoms);
     }
     0
 }

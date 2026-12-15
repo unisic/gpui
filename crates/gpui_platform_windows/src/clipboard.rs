@@ -4,22 +4,24 @@ use anyhow::Result;
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::{HANDLE, HGLOBAL},
+    Foundation::{HANDLE, HGLOBAL, S_OK},
     System::{
+        Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL},
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
             GetClipboardData, GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW,
             SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
+        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT, ReleaseStgMedium},
     },
     UI::Shell::{DragQueryFileW, HDROP},
 };
 use windows::core::{Owned, PCWSTR};
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
+    ClipboardEntry, ClipboardItem, ClipboardString, ExternalData, ExternalPaths, Image,
+    ImageFormat, MAX_EXTERNAL_IMAGE_BYTES, hash,
 };
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
@@ -36,6 +38,58 @@ static CLIPBOARD_PNG_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("PNG")));
 static CLIPBOARD_JPG_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("JFIF")));
+
+static DRAG_URL_FORMATS: LazyLock<[u32; 2]> = LazyLock::new(|| {
+    [
+        register_clipboard_format(windows::core::w!("UniformResourceLocatorW")),
+        register_clipboard_format(windows::core::w!("UniformResourceLocator")),
+    ]
+});
+
+/// What a drag with no file list carries: links, else the image it offers when that is
+/// at most `MAX_EXTERNAL_IMAGE_BYTES` long.
+pub(crate) fn dragged_data(data: &IDataObject) -> Option<ExternalData> {
+    let format = |format: u32| FORMATETC {
+        cfFormat: format as u16,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        if DRAG_URL_FORMATS
+            .iter()
+            .any(|url| data.QueryGetData(&format(*url)) == S_OK)
+        {
+            return Some(ExternalData::RemoteUrls);
+        }
+        let dib = CF_DIB.0 as u32;
+        for image in [
+            *CLIPBOARD_PNG_FORMAT,
+            *CLIPBOARD_JPG_FORMAT,
+            *CLIPBOARD_GIF_FORMAT,
+            dib,
+        ] {
+            let Ok(mut medium) = data.GetData(&format(image)) else {
+                continue;
+            };
+            let bytes = LockedGlobal::lock(medium.u.hGlobal)
+                .filter(|locked| locked.size <= MAX_EXTERNAL_IMAGE_BYTES)
+                .and_then(|locked| {
+                    if image == dib {
+                        convert_dib_to_bmp(locked.as_bytes())
+                    } else {
+                        Some(locked.as_bytes().to_vec())
+                    }
+                });
+            ReleaseStgMedium(&mut medium);
+            if let Some(bytes) = bytes {
+                return Some(ExternalData::Image(bytes.into()));
+            }
+        }
+    }
+    None
+}
 
 static IMAGE_FORMATS_MAP: LazyLock<FxHashMap<u32, ImageFormat>> = LazyLock::new(|| {
     let mut map = FxHashMap::default();

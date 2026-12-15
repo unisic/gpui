@@ -3,7 +3,7 @@ use crate::{
     Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
 };
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
 
 /// An event from a platform input source.
 pub trait InputEvent: Sealed + 'static {
@@ -721,6 +721,27 @@ impl ExternalPaths {
     }
 }
 
+/// The most bytes of a dragged image a platform reads for [`ExternalData::Image`]; a larger
+/// one is refused.
+pub const MAX_EXTERNAL_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// What a drag from the platform carries when it holds no local file.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum ExternalData {
+    /// Links that are not local files, such as a picture dragged out of a browser.
+    /// They are never fetched.
+    RemoteUrls,
+    /// The bytes of a dragged image, in the format its source offered, at most
+    /// [`MAX_EXTERNAL_IMAGE_BYTES`] long.
+    Image(Arc<[u8]>),
+}
+
+impl Render for ExternalData {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 /// Data offered to the platform when an internal drag leaves the window and is
 /// promoted to a native drag session.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -762,6 +783,13 @@ pub enum FileDropEvent {
         position: Point<Pixels>,
         /// The paths of the files that are being dragged.
         paths: ExternalPaths,
+    },
+    /// A drag with no local file has entered the window.
+    EnteredData {
+        /// The position of the mouse relative to the window.
+        position: Point<Pixels>,
+        /// What the drag carries.
+        data: ExternalData,
     },
     /// The files are being dragged over the window
     Pending {

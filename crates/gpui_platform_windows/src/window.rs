@@ -738,6 +738,39 @@ impl PlatformWindow for WindowsWindow {
         self.state.input_handler.take()
     }
 
+    fn can_start_external_drag(&self) -> bool {
+        true
+    }
+
+    fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+        let ExternalDragPayload::Files(paths) = payload;
+        let Some(data) = file_drag_data_object(paths) else {
+            return false;
+        };
+        // The drag is a modal loop that calls back into this window's drop target, so
+        // it runs after the input event that started it has returned.
+        let this = self.inner.clone();
+        self.inner
+            .executor
+            .spawn(async move {
+                unsafe {
+                    SHDoDragDrop(
+                        Some(this.hwnd),
+                        &data,
+                        None::<&IDropSource>,
+                        DROPEFFECT_COPY,
+                    )
+                }
+                .log_err();
+                if let Some(mut func) = this.state.callbacks.input.take() {
+                    func(PlatformInput::FileDrop(FileDropEvent::Ended));
+                    this.state.callbacks.input.set(Some(func));
+                }
+            })
+            .detach();
+        true
+    }
+
     fn prompt(
         &self,
         level: PromptLevel,
@@ -1168,6 +1201,31 @@ impl accesskit::ActionHandler for A11yActionHandler {
     fn do_action(&mut self, request: accesskit::ActionRequest) {
         (self.0)(request);
     }
+}
+
+/// The shell's own data object for the dragged files: CF_HDROP and the shell formats.
+fn file_drag_data_object(paths: &FileDragPaths) -> Option<IDataObject> {
+    let id_lists = paths
+        .entries()
+        .iter()
+        .map(|(path, _)| unsafe { ILCreateFromPathW(&HSTRING::from(path.as_os_str())) })
+        .filter(|id_list| !id_list.is_null())
+        .collect::<Vec<_>>();
+    let const_id_lists = id_lists
+        .iter()
+        .map(|id_list| id_list.cast_const())
+        .collect::<Vec<_>>();
+    let data = if const_id_lists.is_empty() {
+        None
+    } else {
+        unsafe { SHCreateShellItemArrayFromIDLists(&const_id_lists) }
+            .and_then(|items| unsafe { items.BindToHandler(None, &BHID_DataObject) })
+            .log_err()
+    };
+    for id_list in const_id_lists {
+        unsafe { ILFree(Some(id_list)) };
+    }
+    data
 }
 
 #[implement(IDropTarget)]

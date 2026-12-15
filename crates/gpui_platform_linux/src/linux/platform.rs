@@ -1380,6 +1380,20 @@ pub(super) const IMAGE_DROP_MIME_TYPES: [&str; 6] = [
     "image/gif",
 ];
 
+/// The uri list an outbound file drag offers.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn file_uri_list(paths: &gpui::FileDragPaths) -> String {
+    paths
+        .entries()
+        .iter()
+        .filter_map(|(path, _)| http_client::Url::from_file_path(path).ok())
+        .fold(String::new(), |mut list, url| {
+            list.push_str(url.as_str());
+            list.push_str("\r\n");
+            list
+        })
+}
+
 /// The drag a dropped uri list starts: its local files, or with none of those the fact
 /// that it holds links. `None` when it holds neither.
 #[cfg(any(feature = "wayland", feature = "x11"))]

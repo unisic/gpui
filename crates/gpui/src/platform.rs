@@ -491,6 +491,16 @@ pub trait Platform: 'static {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
+    /// As `prompt_for_new_path`, with a title and file types where the platform takes them.
+    fn prompt_for_new_path_with(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        _title: Option<&str>,
+        _filters: &[PathPromptFilter],
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.prompt_for_new_path(directory, suggested_name)
+    }
     fn can_select_mixed_files_and_dirs(&self) -> bool;
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);
@@ -3158,8 +3168,17 @@ pub enum TextRenderingMode {
     Grayscale,
 }
 
+/// A named group of file name patterns offered by a file dialog
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathPromptFilter {
+    /// The name shown to the user, e.g. "Images"
+    pub name: SharedString,
+    /// Glob patterns such as `*.png`; `*` matches every file
+    pub patterns: Vec<SharedString>,
+}
+
 /// The options that can be configured for a file dialog prompt
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PathPromptOptions {
     /// Should the prompt allow files to be selected?
     pub files: bool,
@@ -3169,6 +3188,12 @@ pub struct PathPromptOptions {
     pub multiple: bool,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+    /// The dialog's title; the platform's default when `None`
+    pub title: Option<SharedString>,
+    /// The file types offered, the first one selected; every file when empty
+    pub filters: Vec<PathPromptFilter>,
+    /// The folder the dialog starts in; the platform's choice when `None`
+    pub directory: Option<PathBuf>,
 }
 
 /// What kind of prompt styling to show

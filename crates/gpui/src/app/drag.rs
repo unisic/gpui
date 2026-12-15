@@ -1,6 +1,6 @@
 use crate::{
     AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty,
-    ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window, WindowId,
+    ExternalData, ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window, WindowId,
 };
 use std::{any::Any, mem, sync::Arc};
 
@@ -50,6 +50,12 @@ enum PlatformDragState {
 impl Render for ExternalPaths {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // the platform will render icons for the dragged files
+        Empty
+    }
+}
+
+impl Render for ExternalData {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         Empty
     }
 }
@@ -192,6 +198,18 @@ impl App {
             self.drag.active = Some(AnyDrag {
                 value: Arc::new(paths.clone()),
                 view: self.new(|_| paths).into(),
+                cursor_offset: position,
+                cursor_style: None,
+                external_payload_source: None,
+            });
+        }
+    }
+
+    pub(crate) fn enter_platform_data_drag(&mut self, position: Point<Pixels>, data: ExternalData) {
+        if !self.has_active_drag() {
+            self.drag.active = Some(AnyDrag {
+                value: Arc::new(data.clone()),
+                view: self.new(|_| data).into(),
                 cursor_offset: position,
                 cursor_style: None,
                 external_payload_source: None,

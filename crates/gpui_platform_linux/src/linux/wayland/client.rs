@@ -23,7 +23,6 @@ use calloop_wayland_source::WaylandSource;
 use filedescriptor::Pipe;
 use gpui_util::{ResultExt as _, collections::FxHashMap};
 use http_client::Url;
-use smallvec::SmallVec;
 use wayland_backend::client::ObjectId;
 use wayland_backend::protocol::WEnum;
 use wayland_client::event_created_child;
@@ -89,11 +88,11 @@ use super::{
 };
 
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
+    DOUBLE_CLICK_INTERVAL, IMAGE_DROP_MIME_TYPES, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
     SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
-    reveal_path_internal,
+    modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_limit,
+    reveal_path_internal, uri_list_drop,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
@@ -508,7 +507,7 @@ where
         generation: u64,
         data_offer: DataOffer,
         window: Window,
-        paths: gpui::ExternalPaths,
+        mut entered: FileDropEvent,
     ) -> Option<(Window, PlatformInput)> {
         if !self.is_uri_read_current(generation) {
             data_offer.destroy();
@@ -517,13 +516,13 @@ where
 
         self.data_offer = Some(data_offer);
         self.window = Some(window.clone());
-        Some((
-            window,
-            PlatformInput::FileDrop(FileDropEvent::Entered {
-                position: self.position,
-                paths,
-            }),
-        ))
+        // The pointer may have moved while the data was read.
+        if let FileDropEvent::Entered { position, .. }
+        | FileDropEvent::EnteredData { position, .. } = &mut entered
+        {
+            *position = self.position;
+        }
+        Some((window, PlatformInput::FileDrop(entered)))
     }
 }
 
@@ -3054,10 +3053,24 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
 
+                    // A drag with a file list is read as that; only one without is read
+                    // as the pixels it offers.
+                    let image_mime = state
+                        .data_offers
+                        .iter()
+                        .find(|offer| offer.inner.id() == data_offer.id())
+                        .filter(|offer| !offer.has_mime_type(FILE_LIST_MIME_TYPE))
+                        .and_then(|offer| {
+                            IMAGE_DROP_MIME_TYPES
+                                .into_iter()
+                                .find(|mime| offer.has_mime_type(mime))
+                        });
+
                     let pipe = Pipe::new().unwrap();
-                    data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
-                        BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
-                    });
+                    data_offer.receive(
+                        image_mime.unwrap_or(FILE_LIST_MIME_TYPE).to_string(),
+                        unsafe { BorrowedFd::borrow_raw(pipe.write.as_raw_fd()) },
+                    );
                     let fd = pipe.read;
                     drop(pipe.write);
 
@@ -3067,9 +3080,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .foreground_executor
                         .background_executor();
                     let read_task = executor.spawn(async {
-                        let buffer = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)?;
-                        let text = String::from_utf8(buffer)?;
-                        anyhow::Ok(text)
+                        read_fd_with_limit(fd, PIPE_READ_TIMEOUT, gpui::MAX_EXTERNAL_IMAGE_BYTES)
                     });
 
                     let this = this.clone();
@@ -3079,31 +3090,31 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .foreground_executor
                         .clone()
                         .spawn(async move {
-                            let file_list = match read_task.await {
-                                Ok(list) => list,
+                            let buffer = match read_task.await {
+                                Ok(buffer) => buffer,
                                 Err(err) => {
                                     log::error!("error reading drag and drop pipe: {err:?}");
+                                    data_offer.destroy();
                                     return;
                                 }
                             };
-
-                            let paths: SmallVec<[_; 2]> = file_list
-                                .lines()
-                                .filter_map(|path| Url::parse(path).log_err())
-                                .filter_map(|url| match url.to_file_path() {
-                                    Ok(url) => Some(url),
-                                    Err(()) => {
-                                        log::error!("Failed turn {url:?} into a file path");
-                                        None
-                                    }
+                            let position = Point::new(x.into(), y.into());
+                            let entered = if image_mime.is_some() {
+                                (!buffer.is_empty()).then(|| FileDropEvent::EnteredData {
+                                    position,
+                                    data: gpui::ExternalData::Image(buffer.into()),
                                 })
-                                .collect();
+                            } else {
+                                String::from_utf8(buffer)
+                                    .log_err()
+                                    .and_then(|list| uri_list_drop(&list, position))
+                            };
 
                             // Prevent dropping text from other programs.
-                            if paths.is_empty() {
+                            let Some(entered) = entered else {
                                 data_offer.destroy();
                                 return;
-                            }
+                            };
                             let Some(client) = this.0.upgrade() else {
                                 data_offer.destroy();
                                 return;
@@ -3113,7 +3124,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 uri_read_generation,
                                 data_offer,
                                 drag_window,
-                                gpui::ExternalPaths(paths),
+                                entered,
                             );
 
                             drop(state);
@@ -3170,7 +3181,9 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
 
         if let wl_data_offer::Event::Offer { mime_type } = event {
             // Drag and drop
-            if mime_type == FILE_LIST_MIME_TYPE {
+            if mime_type == FILE_LIST_MIME_TYPE
+                || IMAGE_DROP_MIME_TYPES.contains(&mime_type.as_str())
+            {
                 let serial = state.serial_tracker.get(SerialKind::DataDevice);
                 let mime_type = mime_type.clone();
                 data_offer.accept(serial.as_raw(), Some(mime_type));
@@ -3344,6 +3357,7 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 
 #[cfg(test)]
 mod tests {
+    use smallvec::SmallVec;
     use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
     use super::*;
@@ -3543,7 +3557,10 @@ mod tests {
             generation,
             data_offer,
             window,
-            gpui::ExternalPaths(SmallVec::from_vec(vec![PathBuf::from("/tmp/file")])),
+            FileDropEvent::Entered {
+                position: Point::default(),
+                paths: gpui::ExternalPaths(SmallVec::from_vec(vec![PathBuf::from("/tmp/file")])),
+            },
         )
     }
 

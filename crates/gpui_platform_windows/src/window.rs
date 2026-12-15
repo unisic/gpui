@@ -35,7 +35,7 @@ use windows::{
     core::*,
 };
 
-use crate::clipboard::{DropFiles, with_file_names};
+use crate::clipboard::{DropFiles, dragged_data, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
@@ -1805,6 +1805,22 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                         scale_factor,
                     ),
                     paths: ExternalPaths(paths),
+                });
+                self.handle_drag_drop(input);
+            } else if let Some(data) = dragged_data(idata_obj) {
+                *pdweffect = DROPEFFECT_COPY;
+                let mut cursor_position = cursor_position;
+                ScreenToClient(self.0.hwnd, &mut cursor_position)
+                    .ok()
+                    .log_err();
+                let scale_factor = self.0.state.scale_factor.get();
+                let input = PlatformInput::FileDrop(FileDropEvent::EnteredData {
+                    position: logical_point(
+                        cursor_position.x as f32,
+                        cursor_position.y as f32,
+                        scale_factor,
+                    ),
+                    data,
                 });
                 self.handle_drag_drop(input);
             } else {

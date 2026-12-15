@@ -6596,6 +6596,7 @@ impl Window {
             // find nothing hovered.
             PlatformInput::FileDrop(
                 FileDropEvent::Entered { .. }
+                | FileDropEvent::EnteredData { .. }
                 | FileDropEvent::Pending { .. }
                 | FileDropEvent::Submit { .. },
             ) => InputModality::Mouse,
@@ -6669,6 +6670,15 @@ impl Window {
                 FileDropEvent::Entered { position, paths } => {
                     self.pointer.move_to(position);
                     cx.enter_platform_file_drag(self.handle.window_id(), position, paths);
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    })
+                }
+                FileDropEvent::EnteredData { position, data } => {
+                    self.mouse_position = position;
+                    cx.enter_platform_data_drag(position, data);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),

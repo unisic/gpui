@@ -1327,10 +1327,60 @@ pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
 #[cfg(feature = "wayland")]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// The image types a drag with no file list is read as, in the order they are tried.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) const IMAGE_DROP_MIME_TYPES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
+    "image/gif",
+];
+
+/// The drag a dropped uri list starts: its local files, or with none of those the fact
+/// that it holds links. `None` when it holds neither.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn uri_list_drop(text: &str, position: Point<Pixels>) -> Option<gpui::FileDropEvent> {
+    let mut remote = false;
+    let paths: smallvec::SmallVec<[_; 2]> = text
+        .lines()
+        .filter_map(|line| http_client::Url::parse(line).log_err())
+        .filter_map(|url| {
+            let path = url.to_file_path().ok();
+            remote |= path.is_none();
+            path
+        })
+        .collect();
+    if !paths.is_empty() {
+        Some(gpui::FileDropEvent::Entered {
+            position,
+            paths: gpui::ExternalPaths(paths),
+        })
+    } else if remote {
+        Some(gpui::FileDropEvent::EnteredData {
+            position,
+            data: gpui::ExternalData::RemoteUrls,
+        })
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "wayland")]
 pub(super) fn read_fd_with_timeout(
+    fd: filedescriptor::FileDescriptor,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    read_fd_with_limit(fd, timeout, usize::MAX)
+}
+
+/// `read_fd_with_timeout` that fails once the pipe has given more than `limit` bytes.
+#[cfg(feature = "wayland")]
+pub(super) fn read_fd_with_limit(
     mut fd: filedescriptor::FileDescriptor,
     timeout: Duration,
+    limit: usize,
 ) -> Result<Vec<u8>> {
     fd.set_non_blocking(true)?;
     let mut buffer = Vec::new();
@@ -1355,7 +1405,13 @@ pub(super) fn read_fd_with_timeout(
         }
         match fd.read(&mut chunk) {
             Ok(0) => return Ok(buffer),
-            Ok(len) => buffer.extend_from_slice(&chunk[..len]),
+            Ok(len) => {
+                anyhow::ensure!(
+                    buffer.len() + len <= limit,
+                    "more than {limit} bytes on pipe"
+                );
+                buffer.extend_from_slice(&chunk[..len])
+            }
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1931,6 +1987,36 @@ mod tests {
     }
 
     #[cfg(feature = "wayland")]
+    #[test]
+    fn a_uri_list_drop_is_its_files_or_else_its_links() {
+        use gpui::{ExternalData, FileDropEvent};
+        let at = Point::default();
+        match uri_list_drop("file:///tmp/a.png\r\nhttps://example.com/b.png\r\n", at) {
+            Some(FileDropEvent::Entered { paths, .. }) => {
+                assert_eq!(paths.paths(), [std::path::PathBuf::from("/tmp/a.png")])
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            uri_list_drop("https://example.com/b.png\r\n", at),
+            Some(FileDropEvent::EnteredData {
+                data: ExternalData::RemoteUrls,
+                ..
+            })
+        ));
+        assert!(uri_list_drop("plain words", at).is_none());
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn a_pipe_read_stops_past_its_limit() {
+        use std::io::Write as _;
+        let mut pipe = filedescriptor::Pipe::new().unwrap();
+        pipe.write.write_all(&[0; 9]).unwrap();
+        drop(pipe.write);
+        assert!(read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, 8).is_err());
+    }
+
     mod read_fd_with_timeout {
         use super::super::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
         use std::io::Write as _;

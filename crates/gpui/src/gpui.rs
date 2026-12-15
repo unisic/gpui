@@ -205,13 +205,13 @@ pub use inspector::{Inspector, InspectorElementPath, InspectorRenderer, inspecto
 #[expect(deprecated)]
 pub use interactive::ScrollWheelEvent;
 pub use interactive::{
-    BackGestureEvent, BackGesturePhase, ClickEvent, ExternalDragPayload, ExternalPaths,
-    FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
+    BackGestureEvent, BackGesturePhase, ClickEvent, ExternalData, ExternalDragPayload,
+    ExternalPaths, FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LongPressEvent, ModifiersChangedEvent, MouseButton,
     MouseClickEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, NavigationDirection, PinchEvent, PlatformInput,
     PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TouchClickEvent, TouchDragEvent,
-    TouchEvent, TouchId, TouchPhase,
+    TouchEvent, TouchId, TouchPhase, MAX_EXTERNAL_IMAGE_BYTES,
 };
 pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,

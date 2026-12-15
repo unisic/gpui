@@ -3,23 +3,24 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::{HANDLE, HGLOBAL},
+    Foundation::{HANDLE, HGLOBAL, S_OK},
     System::{
+        Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL},
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
             GetClipboardData, GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW,
             SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
+        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT, ReleaseStgMedium},
     },
     UI::Shell::{DragQueryFileW, HDROP},
 };
 use windows::core::{Owned, PCWSTR};
 
 use gpui::{
-    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalPaths,
-    Image, ImageDecodeLimits, ImageFormat,
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalData, ExternalPaths,
+    Image, ImageDecodeLimits, ImageFormat, MAX_EXTERNAL_IMAGE_BYTES,
 };
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
@@ -72,6 +73,58 @@ fn image_format(id: u32) -> Option<ImageFormat> {
     let len = unsafe { GetClipboardFormatNameW(id, &mut buffer) };
     let name = String::from_utf16(&buffer[..len as usize]).ok()?;
     ImageFormat::from_mime_type(&name)
+}
+
+static DRAG_URL_FORMATS: LazyLock<[u32; 2]> = LazyLock::new(|| {
+    [
+        register_clipboard_format(windows::core::w!("UniformResourceLocatorW")),
+        register_clipboard_format(windows::core::w!("UniformResourceLocator")),
+    ]
+});
+
+/// What a drag with no file list carries: links, else the image it offers when that is
+/// at most `MAX_EXTERNAL_IMAGE_BYTES` long.
+pub(crate) fn dragged_data(data: &IDataObject) -> Option<ExternalData> {
+    let format = |format: u32| FORMATETC {
+        cfFormat: format as u16,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        if DRAG_URL_FORMATS
+            .iter()
+            .any(|url| data.QueryGetData(&format(*url)) == S_OK)
+        {
+            return Some(ExternalData::RemoteUrls);
+        }
+        let dib = CF_DIB.0 as u32;
+        for image in [
+            *CLIPBOARD_PNG_FORMAT,
+            *CLIPBOARD_JPEG_FORMAT,
+            *CLIPBOARD_GIF_FORMAT,
+            dib,
+        ] {
+            let Ok(mut medium) = data.GetData(&format(image)) else {
+                continue;
+            };
+            let bytes = LockedGlobal::lock(medium.u.hGlobal)
+                .filter(|locked| locked.size <= MAX_EXTERNAL_IMAGE_BYTES)
+                .and_then(|locked| {
+                    if image == dib {
+                        convert_dib_to_bmp(locked.as_bytes())
+                    } else {
+                        Some(locked.as_bytes().to_vec())
+                    }
+                });
+            ReleaseStgMedium(&mut medium);
+            if let Some(bytes) = bytes {
+                return Some(ExternalData::Image(bytes.into()));
+            }
+        }
+    }
+    None
 }
 
 fn register_clipboard_format(format: PCWSTR) -> u32 {

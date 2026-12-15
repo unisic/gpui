@@ -57,7 +57,7 @@ use crate::{
     AppContext, AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
     ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId, EventEmitter,
     FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
-    LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
+    LayoutId, Menu, MenuItem, MissingGlyph, PathPromptFilter, PathPromptOptions, Pixels, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton,
     PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation,
     SharedString, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
@@ -2294,6 +2294,20 @@ impl App {
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         self.platform.prompt_for_new_path(directory, suggested_name)
+    }
+
+    /// As [`Self::prompt_for_new_path`], with the dialog's title and the file types it offers.
+    ///
+    /// Linux and Windows honor both; other platforms show their plain dialog.
+    pub fn prompt_for_new_path_with(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        title: Option<&str>,
+        filters: &[PathPromptFilter],
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.platform
+            .prompt_for_new_path_with(directory, suggested_name, title, filters)
     }
 
     /// Reveals the specified path at the platform level, such as in Finder on macOS.

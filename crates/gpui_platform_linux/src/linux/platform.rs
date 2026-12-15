@@ -52,6 +52,21 @@ pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
 const FILE_PICKER_PORTAL_MISSING: &str =
     "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn portal_filters(
+    filters: &[gpui::PathPromptFilter],
+) -> Vec<ashpd::desktop::file_chooser::FileFilter> {
+    filters
+        .iter()
+        .map(|filter| {
+            filter.patterns.iter().fold(
+                ashpd::desktop::file_chooser::FileFilter::new(&filter.name),
+                |portal, pattern| portal.glob(pattern),
+            )
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub(crate) struct PlatformHandlers {
     pub(crate) open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
@@ -799,10 +814,10 @@ impl Platform for LinuxPlatform {
         #[cfg(any(feature = "wayland", feature = "x11"))]
         self.foreground_executor()
             .spawn(async move {
-                let title = if options.directories {
-                    "Open Folder"
-                } else {
-                    "Open File"
+                let title = match &options.title {
+                    Some(title) => title.as_str(),
+                    None if options.directories => "Open Folder",
+                    None => "Open File",
                 };
 
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
@@ -812,6 +827,13 @@ impl Platform for LinuxPlatform {
                     .accept_label(options.prompt.as_ref().map(gpui::SharedString::as_str))
                     .multiple(options.multiple)
                     .directory(options.directories)
+                    .filters(portal_filters(&options.filters))
+                    .current_folder::<&Path>(
+                        options.directory.as_deref().filter(|directory| {
+                            !directory.as_os_str().as_encoded_bytes().contains(&0)
+                        }),
+                    )
+                    .expect("pathbuf should not be nul terminated")
                     .send()
                     .await
                 {
@@ -849,10 +871,26 @@ impl Platform for LinuxPlatform {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.prompt_for_new_path_with(directory, suggested_name, None, &[])
+    }
+
+    fn prompt_for_new_path_with(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        title: Option<&str>,
+        filters: &[gpui::PathPromptFilter],
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
-        let _ = (done_tx.send(Ok(None)), directory, suggested_name);
+        let _ = (
+            done_tx.send(Ok(None)),
+            directory,
+            suggested_name,
+            title,
+            filters,
+        );
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
         let identifier = self.connection.borrow().window_identifier();
@@ -862,13 +900,16 @@ impl Platform for LinuxPlatform {
             .spawn({
                 let directory = directory.to_owned();
                 let suggested_name = suggested_name.map(|s| s.to_owned());
+                let title = title.unwrap_or("Save File").to_owned();
+                let filters = portal_filters(filters);
 
                 async move {
                     let mut request_builder =
                         ashpd::desktop::file_chooser::SaveFileRequest::default()
                             .identifier(identifier.await)
                             .modal(true)
-                            .title("Save File")
+                            .title(title.as_str())
+                            .filters(filters)
                             .current_folder(directory)
                             .expect("pathbuf should not be nul terminated");
 

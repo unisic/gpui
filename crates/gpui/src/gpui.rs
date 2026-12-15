@@ -241,7 +241,7 @@ pub use platform::{
     GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
     KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
     MAX_BUTTONS_PER_SIDE, Menu, MenuItem, Modifiers, NoopTextSystem, OperatingSystem, OsAction,
-    OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    OsMenu, PathPromptFilter, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
     PlatformInfo, PlatformInputHandler, PlatformKeyboardLayout, PlatformKeyboardMapper,
     PlatformTarget, PlatformTextSystem, PlatformWindow, PowerMode, PromptButton, PromptLevel,
     RequestFrameOptions, ResizeEdge, RunnableMeta, SystemMenuType, SystemNotification,

@@ -682,11 +682,23 @@ impl Platform for WindowsPlatform {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> Receiver<Result<Option<PathBuf>>> {
+        self.prompt_for_new_path_with(directory, suggested_name, None, &[])
+    }
+
+    fn prompt_for_new_path_with(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        title: Option<&str>,
+        filters: &[PathPromptFilter],
+    ) -> Receiver<Result<Option<PathBuf>>> {
         dialog::prompt_for_new_path(
             self.dialog_owner(),
             &self.foreground_executor,
             directory,
             suggested_name,
+            title,
+            filters,
         )
     }
 

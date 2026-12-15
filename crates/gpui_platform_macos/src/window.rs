@@ -2177,6 +2177,18 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn set_keep_above(&self, keep_above: bool) {
+        let window = self.0.lock().native_window;
+        let level: NSInteger = if keep_above {
+            NSFloatingWindowLevel
+        } else {
+            NSNormalWindowLevel
+        };
+        unsafe {
+            let _: () = msg_send![window, setLevel: level];
+        }
+    }
+
     fn zoom(&self) {
         let this = self.0.lock();
         let window = this.native_window;

@@ -7470,6 +7470,12 @@ impl Window {
         self.platform_window.minimize();
     }
 
+    /// Keep the current window above the others, or let it go. X11, Windows and macOS;
+    /// nothing on Wayland, where a client has no say in its stacking.
+    pub fn set_keep_above(&self, keep_above: bool) {
+        self.platform_window.set_keep_above(keep_above);
+    }
+
     /// Toggle full screen status on the current window at the platform level.
     pub fn toggle_fullscreen(&self) {
         self.platform_window.toggle_fullscreen();

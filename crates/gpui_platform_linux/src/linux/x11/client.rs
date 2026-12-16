@@ -1432,6 +1432,7 @@ impl X11Client {
                     keystroke,
                     is_held: false,
                     prefer_character_input: false,
+                    scan_code: event.detail as u32,
                 }));
             }
             Event::KeyRelease(event) => {

@@ -362,6 +362,7 @@ impl FrameContext<'_> {
             keystroke: keystroke.clone(),
             is_held: false,
             prefer_character_input: false,
+            scan_code: 0,
         }))?;
         self.dispatch(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }))
     }

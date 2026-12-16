@@ -3030,11 +3030,13 @@ impl App {
         context_stack: Vec<KeyContext>,
         window: &mut Window,
     ) {
+        let scan_code = window.key_scan_code;
         self.keystroke_observers.clone().retain(|callback| {
             callback(
                 &KeystrokeEvent {
                     keystroke: keystroke.clone(),
                     input_preference,
+                    scan_code,
                     action: action.map(|action| action.boxed_clone()),
                     context_stack: context_stack.clone(),
                 },
@@ -3051,11 +3053,13 @@ impl App {
         context_stack: Vec<KeyContext>,
         window: &mut Window,
     ) {
+        let scan_code = window.key_scan_code;
         self.keystroke_interceptors.clone().retain(|callback| {
             callback(
                 &KeystrokeEvent {
                     keystroke: keystroke.clone(),
                     input_preference,
+                    scan_code,
                     action: None,
                     context_stack: context_stack.clone(),
                 },
@@ -3736,6 +3740,9 @@ pub struct KeystrokeEvent {
     /// If the keystroke is part of a multi-stroke binding, it still waits as pending input
     /// even when this is [`InputPreference::CharacterInput`].
     pub input_preference: InputPreference,
+
+    /// [`crate::KeyDownEvent::scan_code`] of the key press being dispatched, 0 when unknown.
+    pub scan_code: u32,
 
     /// The action that was resolved for the keystroke, if any
     pub action: Option<Box<dyn Action>>,

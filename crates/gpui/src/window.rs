@@ -1363,6 +1363,7 @@ pub struct Window {
     focus_generation: FocusGeneration,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
+    pub(crate) key_scan_code: u32,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
@@ -2624,6 +2625,7 @@ impl Window {
             focus_generation: FocusGeneration::INITIAL,
             pending_input: None,
             pending_modifier: ModifierState::default(),
+            key_scan_code: 0,
             pending_input_observers: SingleSubscriberSet::new(),
             prompt: None,
             client_inset: None,
@@ -6468,6 +6470,7 @@ impl Window {
                 keystroke: keystroke.clone(),
                 is_held: false,
                 prefer_character_input: false,
+                scan_code: 0,
             }),
             cx,
         );
@@ -6961,6 +6964,9 @@ impl Window {
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         let mut keystroke: Option<Keystroke> = None;
+        self.key_scan_code = event
+            .downcast_ref::<KeyDownEvent>()
+            .map_or(0, |event| event.scan_code);
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
             if !self.active.get() {
@@ -7395,6 +7401,7 @@ impl Window {
                 keystroke: replay.keystroke.clone(),
                 is_held: false,
                 prefer_character_input: true,
+                scan_code: 0,
             };
 
             cx.propagate();
@@ -10560,6 +10567,7 @@ mod tests {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
                     is_held: false,
                     prefer_character_input: false,
+                    scan_code: 0,
                 }),
                 cx,
             );
@@ -10776,6 +10784,7 @@ mod tests {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
                     is_held: false,
                     prefer_character_input: false,
+                    scan_code: 0,
                 }),
                 cx,
             );

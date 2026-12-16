@@ -410,6 +410,7 @@ impl WindowsWindowInner {
                     keystroke,
                     is_held: lparam.0 & (0x1 << 30) > 0,
                     prefer_character_input,
+                    scan_code: (lparam.0 >> 16) as u32 & 0xff,
                 })
             },
         ) else {

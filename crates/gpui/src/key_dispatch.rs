@@ -1009,6 +1009,7 @@ mod tests {
                     },
                     is_held: false,
                     prefer_character_input,
+                    scan_code: 38,
                 }),
                 cx,
             )
@@ -1994,6 +1995,7 @@ mod tests {
                 let intercepted = intercepted.clone();
                 move |event, _, cx| {
                     assert_eq!(event.input_preference, InputPreference::CharacterInput);
+                    assert_eq!(event.scan_code, 38);
                     intercepted.set(true);
                     cx.stop_propagation();
                 }
@@ -2423,6 +2425,7 @@ mod tests {
                         keystroke,
                         is_held: false,
                         prefer_character_input: false,
+                        scan_code: 0,
                     }))
                 );
             }

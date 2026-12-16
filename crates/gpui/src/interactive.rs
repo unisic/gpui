@@ -32,6 +32,10 @@ pub struct KeyDownEvent {
     /// Whether to prefer character input over keybindings for this keystroke.
     /// In some cases, like AltGr on Windows, modifiers are significant for character input.
     pub prefer_character_input: bool,
+
+    /// The platform's code of the physical key, whatever the layout prints on it: the X11
+    /// keycode on Linux (the evdev code plus 8), the scan code on Windows. 0 when unknown.
+    pub scan_code: u32,
 }
 
 impl Sealed for KeyDownEvent {}

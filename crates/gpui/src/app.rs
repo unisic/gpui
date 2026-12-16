@@ -3900,6 +3900,9 @@ pub struct KeystrokeEvent {
     /// even when this is [`InputPreference::CharacterInput`].
     pub input_preference: InputPreference,
 
+    /// [`crate::KeyDownEvent::scan_code`] of the key press being dispatched, 0 when unknown.
+    pub scan_code: u32,
+
     /// The action that was resolved for the keystroke, if any
     pub action: Option<Box<dyn Action>>,
 

@@ -225,6 +225,9 @@ pub(crate) struct WindowsWindowInner {
     is_resizable: bool,
     is_minimizable: bool,
     modal_owner: Option<HWND>,
+    /// An anchored popup that asked for the input grab: it closes when it stops being the
+    /// active window, as a menu does on a press elsewhere.
+    grab: bool,
 }
 
 impl WindowsWindowState {
@@ -585,6 +588,7 @@ impl WindowsWindowInner {
             is_minimizable: context.is_minimizable,
             system_settings: WindowsSystemSettings::new(),
             modal_owner: context.modal_owner,
+            grab: context.grab,
         }))
     }
 
@@ -831,6 +835,7 @@ struct WindowCreateContext {
     modal_owner: Option<HWND>,
     border_offset: WindowBorderOffset,
     restore: Option<Restore>,
+    grab: bool,
 }
 
 impl WindowResources {
@@ -883,9 +888,39 @@ impl WindowResources {
             "unrendered test windows must stay hidden"
         );
         register_window_class(self.icon);
-        let owner = match params.kind {
+        let mut window_bounds = params.window_bounds;
+        let mut display_id = params.display_id;
+        let mut grab = false;
+        // Neither kind has a frame or a task bar button.
+        let popup = matches!(
+            params.kind,
+            WindowKind::PopUp | WindowKind::AnchoredPopup(_)
+        );
+        let owner = match &params.kind {
             WindowKind::Normal | WindowKind::PopUp => None,
-            WindowKind::AnchoredPopup(_) => return Err(popup::PopupNotSupportedError.into()),
+            WindowKind::AnchoredPopup(options) => {
+                // Without its parent there is nowhere to anchor it; callers fall back to gpui's
+                // in-window popovers.
+                let parent = self
+                    .registry
+                    .find(options.parent)
+                    .ok_or(popup::PopupNotSupportedError)?;
+                let monitor = unsafe { MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) };
+                let parent_display = WindowsDisplay::display_id_for_monitor(monitor);
+                let display = WindowsDisplay::new(parent_display)
+                    .context("failed to find the popup parent's monitor")?;
+                let mut origin = POINT::default();
+                unsafe { ClientToScreen(parent, &mut origin).ok()? };
+                let logical = |device: i32| px(device as f32 / display.scale_factor());
+                window_bounds = WindowBounds::Windowed(options.place(
+                    point(logical(origin.x), logical(origin.y)),
+                    window_bounds.get_bounds().size,
+                    display.visible_bounds(),
+                ));
+                display_id = Some(parent_display);
+                grab = options.grab;
+                Some(parent)
+            }
             WindowKind::Floating => {
                 // SAFETY: GetActiveWindow only queries the calling UI thread.
                 self.registry
@@ -913,7 +948,7 @@ impl WindowResources {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
+        let (mut dwexstyle, dwstyle) = if popup {
             (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
         } else {
             let mut dwstyle = WS_SYSMENU;
@@ -944,8 +979,7 @@ impl WindowResources {
         }
 
         let hinstance = get_module_handle();
-        let target = params
-            .display_id
+        let target = display_id
             .and_then(WindowsDisplay::new)
             .or_else(WindowsDisplay::primary_monitor)
             .context("failed to find any monitor")?;
@@ -954,19 +988,19 @@ impl WindowResources {
             .upgrade()
             .context("platform closed")?
             .window_appearance();
-        let (display, requested_frame) = restore_bounds(target, params.window_bounds);
+        let (display, requested_frame) = restore_bounds(target, window_bounds);
         let border_offset =
             WindowBorderOffset::new(dwstyle, dwexstyle, display.dpi(), hide_title_bar)?;
         // The visible border can only be measured once the HWND exists, so start
         // from the usual 1px and correct the placement after creation.
         let window_rect = border_offset.window_rect_for_frame(requested_frame, 1);
-        let fullscreen = matches!(params.window_bounds, WindowBounds::Fullscreen(_));
+        let fullscreen = matches!(window_bounds, WindowBounds::Fullscreen(_));
         let frame = RestoreFrame {
             bounds: requested_frame,
             monitor: display.handle,
             capture_scale: display.scale_factor(),
         };
-        let (style, rect, restore) = match params.window_bounds {
+        let (style, rect, restore) = match window_bounds {
             WindowBounds::Windowed(_) => (dwstyle, window_rect, None),
             WindowBounds::Maximized(_) => (
                 dwstyle | WS_MAXIMIZE,
@@ -1005,6 +1039,7 @@ impl WindowResources {
             modal_owner,
             border_offset,
             restore,
+            grab,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -1032,7 +1067,7 @@ impl WindowResources {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
-        let is_popup = params.kind == WindowKind::PopUp;
+        let is_popup = popup;
         if is_popup {
             hide_dwm_border(hwnd, windows_build_number);
         }

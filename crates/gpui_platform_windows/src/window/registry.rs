@@ -125,6 +125,16 @@ impl WindowRegistry {
         frontmost.or(popup)
     }
 
+    /// The HWND of the live window `handle` names.
+    pub(crate) fn find(&self, handle: gpui::AnyWindowHandle) -> Option<HWND> {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(|(_, window)| window.upgrade())
+            .find(|window| !window.destroyed.get() && window.handle == handle)
+            .map(|window| window.hwnd)
+    }
+
     #[cfg(any(feature = "d3d11", test))]
     pub(crate) fn for_each_live_window(&self, mut visit: impl FnMut(HWND)) {
         self.for_each_live_inner(|window| visit(window.hwnd));

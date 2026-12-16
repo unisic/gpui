@@ -111,6 +111,9 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
+    /// An anchored popup that asked for the input grab: it closes when it stops being the
+    /// active window, as a menu does on a press elsewhere.
+    pub(crate) grab: bool,
     windows_build_number: u32,
 }
 
@@ -306,6 +309,7 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
+            grab: context.grab,
             windows_build_number: context.windows_build_number,
         }))
     }
@@ -441,6 +445,7 @@ struct WindowCreateContext {
     graphics: GraphicsSession,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
+    grab: bool,
 }
 
 impl WindowsWindow {
@@ -448,12 +453,33 @@ impl WindowsWindow {
         handle: AnyWindowHandle,
         params: WindowParams,
         creation_info: WindowCreationInfo,
+        popup_parent: Option<HWND>,
     ) -> Result<Self> {
-        // Native popups are not implemented on Windows yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = params.kind {
-            return Err(popup::PopupNotSupportedError.into());
+        let mut params = params;
+        let mut grab = false;
+        if let WindowKind::AnchoredPopup(options) = &params.kind {
+            // Without its parent there is nowhere to anchor it; callers fall back to gpui's
+            // in-window popovers.
+            let parent = popup_parent.ok_or(popup::PopupNotSupportedError)?;
+            let monitor = unsafe { MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) };
+            let display = WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(monitor))
+                .context("failed to find the popup parent's monitor")?;
+            let mut origin = POINT::default();
+            unsafe { ClientToScreen(parent, &mut origin).ok()? };
+            let logical = |device: i32| px(device as f32 / display.scale_factor());
+            params.bounds = options.place(
+                point(logical(origin.x), logical(origin.y)),
+                params.bounds.size,
+                display.visible_bounds(),
+            );
+            params.display_id = Some(display.display_id);
+            grab = options.grab;
         }
+        // Neither kind has a frame or a task bar button.
+        let popup = matches!(
+            params.kind,
+            WindowKind::PopUp | WindowKind::AnchoredPopup(_)
+        );
 
         let WindowCreationInfo {
             icon,
@@ -498,7 +524,7 @@ impl WindowsWindow {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
+        let (mut dwexstyle, dwstyle) = if popup {
             (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
         } else {
             let mut dwstyle = WS_SYSMENU;
@@ -554,6 +580,7 @@ impl WindowsWindow {
             graphics,
             draw_coordinator,
             parent_hwnd,
+            grab,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -565,7 +592,7 @@ impl WindowsWindow {
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                parent_hwnd,
+                parent_hwnd.or(popup_parent),
                 None,
                 Some(hinstance.into()),
                 Some(&context as *const _ as *const _),
@@ -581,7 +608,7 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
-        if params.kind == WindowKind::PopUp {
+        if popup {
             hide_dwm_border(hwnd, windows_build_number);
         }
         this.state.border_offset.update(hwnd)?;

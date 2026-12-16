@@ -777,7 +777,21 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
+        let popup_parent = match &options.kind {
+            WindowKind::AnchoredPopup(popup) => {
+                self.raw_window_handles.read().iter().find_map(|tracked| {
+                    let hwnd = tracked.handle.as_raw();
+                    (self.window_from_hwnd(hwnd)?.handle == popup.parent).then_some(hwnd)
+                })
+            }
+            _ => None,
+        };
+        let window = WindowsWindow::new(
+            handle,
+            options,
+            self.generate_creation_info()?,
+            popup_parent,
+        )?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),

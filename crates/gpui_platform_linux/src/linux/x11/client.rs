@@ -1484,6 +1484,13 @@ impl X11Client {
                     window.handle_ime_commit(text);
                     state = self.0.borrow_mut();
                 }
+                if window.grabbed_outside(position) {
+                    drop(state);
+                    if window.should_close() {
+                        window.close();
+                    }
+                    return Some(());
+                }
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_elapsed = state.last_click.elapsed();
@@ -1927,10 +1934,16 @@ impl X11Client {
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
-        let parent_window = state
-            .keyboard_focused_window
-            .and_then(|focused_window| state.windows.get(&focused_window))
-            .map(|w| w.window.clone());
+        let parent_window = match &params.kind {
+            gpui::WindowKind::AnchoredPopup(options) => state
+                .windows
+                .values()
+                .find(|w| w.window.state.borrow().handle == options.parent),
+            _ => state
+                .keyboard_focused_window
+                .and_then(|focused_window| state.windows.get(&focused_window)),
+        }
+        .map(|w| w.window.clone());
         let x_window = state
             .xcb_connection
             .generate_id()

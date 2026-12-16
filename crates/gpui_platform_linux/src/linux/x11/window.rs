@@ -83,6 +83,7 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
         _NET_WM_WINDOW_TYPE_DIALOG,
+        _NET_WM_WINDOW_TYPE_POPUP_MENU,
         _NET_WM_STATE_MODAL,
         _NET_WM_SYNC,
         _NET_SUPPORTED,
@@ -337,6 +338,8 @@ pub(crate) struct X11WindowState {
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
+    /// An anchored popup that asked for the input grab.
+    grab: bool,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
@@ -522,15 +525,42 @@ impl X11WindowState {
         supports_xinput_gestures: bool,
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
-        // Native popups are not implemented on X11 yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = params.kind {
-            return Err(PopupNotSupportedError.into());
-        }
-
         let x_screen_index = params
             .display_id
             .map_or(x_main_screen_index, |did| u64::from(did) as usize);
+
+        let mut params = params;
+        let mut grab = false;
+        if let WindowKind::AnchoredPopup(options) = &params.kind {
+            // Without its parent there is nowhere to anchor it; callers fall back to gpui's
+            // in-window popovers.
+            let parent = parent_window.as_ref().ok_or(PopupNotSupportedError)?;
+            let screen = &xcb.setup().roots[x_screen_index];
+            let origin = get_reply(
+                || "X11 TranslateCoordinates failed.",
+                xcb.translate_coordinates(parent.x_window, screen.root, 0, 0),
+            )?;
+            let logical = |device: i32| px(device as f32 / scale_factor);
+            // ponytail: kept inside the whole X screen, not the monitor under the parent;
+            // RandR's monitor list when a menu may not straddle two monitors.
+            params.window_bounds = WindowBounds::Windowed(options.place(
+                Point::new(logical(origin.dst_x.into()), logical(origin.dst_y.into())),
+                params.window_bounds.get_bounds().size,
+                Bounds::new(
+                    Point::default(),
+                    Size::new(
+                        logical(screen.width_in_pixels.into()),
+                        logical(screen.height_in_pixels.into()),
+                    ),
+                ),
+            ));
+            grab = options.grab;
+        }
+        // No window manager places or frames either kind.
+        let popup = matches!(
+            params.kind,
+            WindowKind::PopUp | WindowKind::AnchoredPopup(_)
+        );
 
         let visual_set = find_visuals(xcb, x_screen_index);
 
@@ -559,7 +589,7 @@ impl X11WindowState {
             // https://stackoverflow.com/questions/43218127/x11-xlib-xcb-creating-a-window-requires-border-pixel-if-specifying-colormap-wh
             .border_pixel(visual_set.black_pixel)
             .colormap(colormap)
-            .override_redirect((params.kind == WindowKind::PopUp) as u32)
+            .override_redirect(popup as u32)
             .event_mask(
                 xproto::EventMask::EXPOSURE
                     | xproto::EventMask::STRUCTURE_NOTIFY
@@ -660,6 +690,19 @@ impl X11WindowState {
                         atoms._NET_WM_WINDOW_TYPE,
                         xproto::AtomEnum::ATOM,
                         &[atoms._NET_WM_WINDOW_TYPE_NOTIFICATION],
+                    ),
+                )?;
+            }
+
+            if let WindowKind::AnchoredPopup(_) = params.kind {
+                check_reply(
+                    || "X11 ChangeProperty32 setting window type for popup failed.",
+                    xcb.change_property32(
+                        xproto::PropMode::REPLACE,
+                        x_window,
+                        atoms._NET_WM_WINDOW_TYPE,
+                        xproto::AtomEnum::ATOM,
+                        &[atoms._NET_WM_WINDOW_TYPE_POPUP_MENU],
                     ),
                 )?;
             }
@@ -886,6 +929,7 @@ impl X11WindowState {
                 redraw_requested: false,
                 appearance,
                 handle,
+                grab,
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 client_side_decorations_supported,
                 supports_net_moveresize_window,
@@ -1032,6 +1076,43 @@ impl X11Window {
         Ok(())
     }
 
+    /// A menu's grab: keys come to the popup, and so does a press outside the application's
+    /// windows, which closes it. Destroying the window ends both grabs.
+    fn grab_input(&self) -> anyhow::Result<()> {
+        let xcb = &self.0.xcb;
+        let pointer = get_reply(
+            || "X11 XIGetClientPointer failed.",
+            xcb.xinput_xi_get_client_pointer(self.0.x_window),
+        )?;
+        let mask = xinput::XIEventMask::BUTTON_PRESS
+            | xinput::XIEventMask::BUTTON_RELEASE
+            | xinput::XIEventMask::MOTION;
+        get_reply(
+            || "X11 XIGrabDevice failed.",
+            xcb.xinput_xi_grab_device(
+                self.0.x_window,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                pointer.deviceid,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+                xinput::GrabOwner::OWNER,
+                &[u32::from(mask)],
+            ),
+        )?;
+        get_reply(
+            || "X11 GrabKeyboard failed.",
+            xcb.grab_keyboard(
+                false,
+                self.0.x_window,
+                x11rb::CURRENT_TIME,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+            ),
+        )?;
+        Ok(())
+    }
+
     fn get_root_position(
         &self,
         position: Point<Pixels>,
@@ -1088,6 +1169,12 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
+    /// A press at `position` that only this popup's grab brought here: it lies outside it.
+    pub(crate) fn grabbed_outside(&self, position: Point<Pixels>) -> bool {
+        let state = self.state.borrow();
+        state.grab && !Bounds::new(Point::default(), state.bounds.size).contains(&position)
+    }
+
     pub(crate) fn should_close(&self) -> bool {
         let mut cb = self.callbacks.borrow_mut();
         if let Some(mut should_close) = cb.should_close.take() {
@@ -1779,6 +1866,9 @@ impl PlatformWindow for X11Window {
             || "X11 MapWindow failed.",
             self.0.xcb.map_window(self.0.x_window),
         )?;
+        if self.0.state.borrow().grab {
+            self.grab_input().log_err();
+        }
         Ok(())
     }
 

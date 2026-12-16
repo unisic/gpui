@@ -218,6 +218,9 @@ pub(crate) struct WindowsWindowInner {
     is_resizable: bool,
     is_minimizable: bool,
     parent_hwnd: Option<HWND>,
+    /// An anchored popup that asked for the input grab: it closes when it stops being the
+    /// active window, as a menu does on a press elsewhere.
+    grab: bool,
 }
 
 impl WindowsWindowState {
@@ -555,6 +558,7 @@ impl WindowsWindowInner {
             is_minimizable: context.is_minimizable,
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
+            grab: context.grab,
         }))
     }
 
@@ -727,6 +731,7 @@ struct WindowCreateContext {
     parent_hwnd: Option<HWND>,
     border_offset: WindowBorderOffset,
     restore: Option<Restore>,
+    grab: bool,
 }
 
 impl WindowResources {
@@ -736,11 +741,37 @@ impl WindowResources {
         params: WindowParams,
         graphics: WindowGraphics,
     ) -> Result<Box<dyn PlatformWindow>> {
-        // Native popups are not implemented on Windows yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = params.kind {
-            return Err(popup::PopupNotSupportedError.into());
+        let mut params = params;
+        let mut grab = false;
+        let mut popup_parent = None;
+        if let WindowKind::AnchoredPopup(options) = &params.kind {
+            // Without its parent there is nowhere to anchor it; callers fall back to gpui's
+            // in-window popovers.
+            let parent = self
+                .registry
+                .find(options.parent)
+                .ok_or(popup::PopupNotSupportedError)?;
+            let monitor = unsafe { MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) };
+            let display_id = WindowsDisplay::display_id_for_monitor(monitor);
+            let display = WindowsDisplay::new(display_id)
+                .context("failed to find the popup parent's monitor")?;
+            let mut origin = POINT::default();
+            unsafe { ClientToScreen(parent, &mut origin).ok()? };
+            let logical = |device: i32| px(device as f32 / display.scale_factor());
+            params.window_bounds = WindowBounds::Windowed(options.place(
+                point(logical(origin.x), logical(origin.y)),
+                params.window_bounds.get_bounds().size,
+                display.visible_bounds(),
+            ));
+            params.display_id = Some(display_id);
+            grab = options.grab;
+            popup_parent = Some(parent);
         }
+        // Neither kind has a frame or a task bar button.
+        let popup = matches!(
+            params.kind,
+            WindowKind::PopUp | WindowKind::AnchoredPopup(_)
+        );
 
         let windows_build_number = self.windows_build_number;
         #[cfg(test)]
@@ -777,7 +808,7 @@ impl WindowResources {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
+        let (mut dwexstyle, dwstyle) = if popup {
             (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
         } else {
             let mut dwstyle = WS_SYSMENU;
@@ -855,6 +886,7 @@ impl WindowResources {
             parent_hwnd,
             border_offset,
             restore,
+            grab,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -866,7 +898,7 @@ impl WindowResources {
                 rect.top,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
-                parent_hwnd,
+                parent_hwnd.or(popup_parent),
                 None,
                 Some(hinstance.into()),
                 Some(&context as *const _ as *const _),
@@ -882,7 +914,7 @@ impl WindowResources {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
-        let is_popup = params.kind == WindowKind::PopUp;
+        let is_popup = popup;
         if is_popup {
             hide_dwm_border(hwnd, windows_build_number);
         }

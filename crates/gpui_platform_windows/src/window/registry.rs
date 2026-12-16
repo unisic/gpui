@@ -77,6 +77,16 @@ impl WindowRegistry {
             .and_then(|(_, window)| window.upgrade())
     }
 
+    /// The HWND of the live window `handle` names.
+    pub(crate) fn find(&self, handle: gpui::AnyWindowHandle) -> Option<HWND> {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(|(_, window)| window.upgrade())
+            .find(|window| !window.destroyed.get() && window.handle == handle)
+            .map(|window| window.hwnd)
+    }
+
     /// Dispatch can re-enter teardown. Release the borrow before the first
     /// callback and skip HWNDs destroyed and possibly reused since the snapshot.
     #[cfg(any(feature = "d3d11", test))]

@@ -273,6 +273,7 @@ impl SvgRenderer {
 
         let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
         image.scale_factor = image_scale_factor;
+        image.minify = true;
         Ok(Arc::new(image))
     }
 

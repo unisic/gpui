@@ -1262,14 +1262,10 @@ impl WindowImageAtlasCache {
     fn record_painted(
         &mut self,
         data: &Arc<RenderImage>,
-        frame_index: usize,
+        params: RenderImageParams,
         texture_id: AtlasTextureId,
         bytes: usize,
     ) {
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
         self.live_images
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
@@ -1294,20 +1290,18 @@ impl WindowImageAtlasCache {
         rendered_painted: &[RenderImageParams],
         next_painted: &[RenderImageParams],
     ) {
-        for frame_index in 0..data.frame_count() {
-            let params = RenderImageParams {
-                image_id: data.id,
-                frame_index,
-            };
-            if rendered_painted.contains(&params) || next_painted.contains(&params) {
-                if let Some(tile) = self.resident_tiles.get_mut(&params) {
-                    tile.evict_when_inactive = true;
-                }
-            } else {
-                self.resident_tiles.remove(&params);
-                sprite_atlas.remove(&AtlasKey::from(params));
+        // Every frame at every level it was put in the atlas at.
+        self.resident_tiles.retain(|params, tile| {
+            if params.image_id != data.id {
+                return true;
             }
-        }
+            if rendered_painted.contains(params) || next_painted.contains(params) {
+                tile.evict_when_inactive = true;
+                return true;
+            }
+            sprite_atlas.remove(&AtlasKey::from(*params));
+            false
+        });
         self.prune_dead_live_images();
     }
 
@@ -1660,6 +1654,75 @@ impl FramePacer {
         }
         false
     }
+}
+
+/// The most pixels a frame may have to be halved on the CPU. The halving runs on the main
+/// thread once per image and size, about 4 ms per million pixels in an optimized build: a
+/// 5K screenshot (15 Mpx) would cost a frame or more, so it is drawn as before.
+const MAX_MINIFIED_PIXELS: i64 = 2048 * 2048;
+
+/// How many times a frame of `frame` pixels can be halved and still cover `target` device
+/// pixels on both sides. 0 for a frame drawn at its size or larger.
+fn reduction_level(frame: Size<DevicePixels>, target: Size<ScaledPixels>) -> u8 {
+    let (mut width, mut height) = (frame.width.0, frame.height.0);
+    let mut level = 0;
+    while level < 12
+        && (width / 2) as f32 >= target.width.0
+        && (height / 2) as f32 >= target.height.0
+    {
+        width /= 2;
+        height /= 2;
+        level += 1;
+    }
+    level
+}
+
+fn halved_size(frame: Size<DevicePixels>, level: u8) -> Size<DevicePixels> {
+    size(
+        DevicePixels((frame.width.0 >> level).max(1)),
+        DevicePixels((frame.height.0 >> level).max(1)),
+    )
+}
+
+/// `bytes`, a BGRA frame with straight alpha, halved `level` times. Each pixel is the mean
+/// of a 2x2 block with the colors weighted by alpha, so the clear pixels round a shape
+/// do not darken its edge.
+fn halve_bgra(bytes: &[u8], frame: Size<DevicePixels>, level: u8) -> Vec<u8> {
+    let (mut width, mut height) = (
+        frame.width.0.max(1) as usize,
+        frame.height.0.max(1) as usize,
+    );
+    let mut source = Cow::Borrowed(bytes);
+    for _ in 0..level {
+        let (half_width, half_height) = ((width / 2).max(1), (height / 2).max(1));
+        let mut half = vec![0u8; half_width * half_height * 4];
+        for y in 0..half_height {
+            for x in 0..half_width {
+                let mut sums = [0u32; 4];
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let sx = (x * 2 + dx).min(width - 1);
+                    let sy = (y * 2 + dy).min(height - 1);
+                    let pixel = &source[(sy * width + sx) * 4..][..4];
+                    let alpha = pixel[3] as u32;
+                    for channel in 0..3 {
+                        sums[channel] += pixel[channel] as u32 * alpha;
+                    }
+                    sums[3] += alpha;
+                }
+                let out = &mut half[(y * half_width + x) * 4..][..4];
+                if sums[3] > 0 {
+                    for channel in 0..3 {
+                        out[channel] = ((sums[channel] + sums[3] / 2) / sums[3]) as u8;
+                    }
+                }
+                out[3] = ((sums[3] + 2) / 4) as u8;
+            }
+        }
+        source = Cow::Owned(half);
+        width = half_width;
+        height = half_height;
+    }
+    source.into_owned()
 }
 
 fn minimum_frame_interval(
@@ -6077,29 +6140,44 @@ impl Window {
             return Ok(());
         }
 
+        let frame_size = data.size(frame_index);
+        // The atlas has no mipmaps and the GPU samples it bilinearly, so a frame drawn at a
+        // fraction of its size skips most of its pixels and aliases: a 256 px SVG raster in
+        // a 20 px box. Such a frame goes into the atlas already halved, down to the first
+        // size that still covers the box, so the GPU never shrinks it by more than 2x.
+        let level = if data.minify
+            && frame_size.width.0 as i64 * frame_size.height.0 as i64 <= MAX_MINIFIED_PIXELS
+        {
+            reduction_level(frame_size, image_bounds.size.scale(self.scale_factor()))
+        } else {
+            0
+        };
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
+            level,
         };
-        let frame_size = data.size(frame_index);
-        let tile_bytes = (frame_size.width.0.max(0) as usize)
-            .saturating_mul(frame_size.height.0.max(0) as usize)
+        let tile_size = halved_size(frame_size, level);
+        let tile_bytes = (tile_size.width.0.max(0) as usize)
+            .saturating_mul(tile_size.height.0.max(0) as usize)
             .saturating_mul(4);
 
         let tile = self
             .sprite_atlas
             .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    frame_size,
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
+                let bytes = data
+                    .as_bytes(frame_index)
+                    .expect("It's the caller's job to pass a valid frame index");
+                let bytes = if level == 0 {
+                    Cow::Borrowed(bytes)
+                } else {
+                    Cow::Owned(halve_bgra(bytes, frame_size, level))
+                };
+                Ok(Some((tile_size, bytes)))
             })?
             .expect("Callback above only returns Some");
 
-        let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
+        let frame_bytes = if tile_size.width.0 > 512 || tile_size.height.0 > 512 {
             self.sprite_atlas
                 .texture_bytes(tile.texture_id)
                 .max(tile_bytes)
@@ -6109,7 +6187,7 @@ impl Window {
 
         self.next_frame.painted_images.push(params);
         self.image_atlas_cache
-            .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
+            .record_painted(&data, params, tile.texture_id, frame_bytes);
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -6232,6 +6310,7 @@ impl Window {
             .contains(&AtlasKey::from(RenderImageParams {
                 image_id,
                 frame_index,
+                level: 0,
             }))
     }
 
@@ -6244,6 +6323,7 @@ impl Window {
                     &RenderImageParams {
                         image_id: data.id,
                         frame_index,
+                        level: 0,
                     }
                     .into(),
                 )
@@ -12279,22 +12359,24 @@ mod tests {
         let params_a = crate::RenderImageParams {
             image_id: image_a.id,
             frame_index: 0,
+            level: 0,
         };
         let params_b = crate::RenderImageParams {
             image_id: image_b.id,
             frame_index: 0,
+            level: 0,
         };
 
         let tile_a = atlas
             .insert_image_on_texture(params_a, 0)
             .expect("tile a inserted");
-        cache.record_painted(&image_a, 0, tile_a.texture_id, 8 * 8 * 4);
+        cache.record_painted(&image_a, params_a, tile_a.texture_id, 8 * 8 * 4);
         cache.finish_frame(&atlas, &[params_a]);
 
         let tile_b = atlas
             .insert_image_on_texture(params_b, 1)
             .expect("tile b inserted");
-        cache.record_painted(&image_b, 0, tile_b.texture_id, 8 * 8 * 4);
+        cache.record_painted(&image_b, params_b, tile_b.texture_id, 8 * 8 * 4);
         cache.finish_frame(&atlas, &[params_b]);
 
         assert!(atlas.contains(&AtlasKey::from(params_a)));
@@ -12439,6 +12521,40 @@ mod tests {
                 )
             })
         }
+    }
+
+    #[test]
+    fn test_a_frame_drawn_small_is_halved_until_it_just_covers_its_box() {
+        let frame = size(DevicePixels(256), DevicePixels(256));
+        let device = |side: f32| size(ScaledPixels(side), ScaledPixels(side));
+        assert_eq!(super::reduction_level(frame, device(256.)), 0);
+        assert_eq!(super::reduction_level(frame, device(300.)), 0);
+        assert_eq!(super::reduction_level(frame, device(128.)), 1);
+        // 256 to 20 device pixels: 32 px still covers 20, 16 would not.
+        assert_eq!(super::reduction_level(frame, device(20.)), 3);
+        assert_eq!(
+            super::halved_size(frame, 3),
+            size(DevicePixels(32), DevicePixels(32))
+        );
+        assert_eq!(
+            super::reduction_level(size(DevicePixels(1), DevicePixels(1)), device(0.1)),
+            0
+        );
+
+        // A red pixel beside three clear ones: the color stays red, a quarter as opaque.
+        let mut bytes = vec![0u8; 2 * 2 * 4];
+        bytes[..4].copy_from_slice(&[0, 0, 255, 255]);
+        let halved = super::halve_bgra(&bytes, size(DevicePixels(2), DevicePixels(2)), 1);
+        assert_eq!(halved, [0, 0, 255, 64]);
+
+        // An odd side keeps its last column; two levels of a 5x4 frame end at 1x1.
+        let opaque = vec![200u8; 5 * 4 * 4];
+        let halved = super::halve_bgra(&opaque, size(DevicePixels(5), DevicePixels(4)), 2);
+        assert_eq!(halved, [200, 200, 200, 200]);
+        assert_eq!(
+            super::halved_size(size(DevicePixels(5), DevicePixels(4)), 2),
+            size(DevicePixels(1), DevicePixels(1))
+        );
     }
 
     fn make_test_render_image(frame_count: usize, width: u32, height: u32) -> Arc<RenderImage> {

@@ -657,7 +657,9 @@ impl Asset for ImageAssetLoader {
                     _ => decode_static_image(&bytes, format)?,
                 };
 
-                Ok(Arc::new(RenderImage::new(data)))
+                let mut image = RenderImage::new(data);
+                image.minify = true;
+                Ok(Arc::new(image))
             } else {
                 svg_renderer
                     .render_single_frame(&bytes, 1.0)

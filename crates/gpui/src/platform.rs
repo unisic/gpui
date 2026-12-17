@@ -3797,7 +3797,9 @@ impl Image {
             ImageFormat::Pnm => decode_static_image(&self.bytes, image::ImageFormat::Pnm)?,
         };
 
-        Ok(Arc::new(RenderImage::new(frames)))
+        let mut image = RenderImage::new(frames);
+        image.minify = true;
+        Ok(Arc::new(image))
     }
 
     /// Get the format of the clipboard image
@@ -3996,6 +3998,7 @@ mod atlas_tests {
         AtlasKey::Image(RenderImageParams {
             image_id: crate::ImageId(image_id),
             frame_index: 0,
+            level: 0,
         })
     }
 

@@ -37,6 +37,8 @@ pub struct ImageId(pub usize);
 pub struct RenderImageParams {
     pub image_id: ImageId,
     pub frame_index: usize,
+    /// How many times the frame was halved before it went into the atlas.
+    pub level: u8,
 }
 
 /// A cached and processed image, in BGRA format
@@ -45,6 +47,9 @@ pub struct RenderImage {
     pub id: ImageId,
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
+    /// Decoded once by the asset loader and kept, so it may be shrunk on the CPU when drawn
+    /// small. An image the app builds itself may change every frame and is drawn as given.
+    pub(crate) minify: bool,
     data: SmallVec<[Frame; 1]>,
 }
 
@@ -64,6 +69,7 @@ impl RenderImage {
         Self {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
+            minify: false,
             data: data.into(),
         }
     }

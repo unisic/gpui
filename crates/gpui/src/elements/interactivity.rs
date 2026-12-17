@@ -12,6 +12,7 @@ use crate::{
     StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
     geometry::PrecisePixels, point, size, window::ElementMouseListener,
 };
+use crate::gestures::WHEEL_LINE;
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -2204,7 +2205,7 @@ impl Interactivity {
                             }
 
                             let scroll_offset =
-                                self.clamp_scroll_position(bounds, content_size, &style, window);
+                                self.clamp_scroll_position(bounds, content_size, &style, window, cx);
                             let pushed_group =
                                 if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
                                     let contains_mouse = hitbox
@@ -2276,6 +2277,7 @@ impl Interactivity {
         content_size: Size<Pixels>,
         style: &Style,
         window: &mut Window,
+        cx: &mut App,
     ) -> Point<Pixels> {
         fn scroll_extent(content: Pixels, padding: Pixels, viewport: Pixels) -> PrecisePixels {
             let extent = PrecisePixels::from(content) + PrecisePixels::from(padding)
@@ -2319,6 +2321,20 @@ impl Interactivity {
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
+            if let Some(ongoing_scroll) = self.ongoing_scroll.as_ref() {
+                let before = scroll_offset.map(Pixels::from);
+                let mut offset = before;
+                if ongoing_scroll.borrow_mut().tick(
+                    &mut offset,
+                    scroll_max.map(Pixels::from),
+                    cx.background_executor().now(),
+                ) {
+                    window.request_animation_frame();
+                }
+                if offset != before {
+                    *scroll_offset = offset.map(PrecisePixels::from);
+                }
+            }
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, PrecisePixels::ZERO);
             if scroll_to_bottom {
@@ -3113,26 +3129,42 @@ impl Interactivity {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        if let Some(scroll_offset) = self.scroll_offset.clone() {
-            let ongoing_scroll = self.ongoing_scroll.clone();
+        if let (Some(scroll_offset), Some(ongoing_scroll)) =
+            (self.scroll_offset.clone(), self.ongoing_scroll.clone())
+        {
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
             let viewport_size = hitbox.bounds.size;
-            let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let scroll_max = self.scroll_max;
+            // A press stops a glide: a click must not land on a control that
+            // the tail of a wheel step is still sliding out from under it.
+            window.on_mouse_event({
+                let hitbox = hitbox.clone();
+                let ongoing_scroll = ongoing_scroll.clone();
+                move |_: &MouseDownEvent, phase, window, _| {
+                    if phase == DispatchPhase::Capture && hitbox.should_handle_scroll(window) {
+                        ongoing_scroll.borrow_mut().stop_glide();
+                    }
+                }
+            });
+            let hitbox = hitbox.clone();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height, viewport_size);
+                // The innermost view with room takes the event; the ones around it
+                // stay put, and content that fits leaves it to the view behind.
+                if phase == DispatchPhase::Bubble
+                    && !window.scroll_claimed
+                    && hitbox.should_handle_scroll(window)
+                {
+                    let wheel = !event.delta.precise();
+                    let mut delta = event.delta.pixel_delta(
+                        if wheel { WHEEL_LINE } else { line_height },
+                        viewport_size,
+                    );
 
-                    if restrict_scroll_to_axis
-                        && event.delta.precise()
-                        && let Some(ongoing_scroll) = &ongoing_scroll
-                    {
+                    if restrict_scroll_to_axis && event.delta.precise() {
                         ongoing_scroll
                             .borrow_mut()
                             .filter(&mut delta, event.touch_phase);
@@ -3179,16 +3211,35 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
-                    // A stationary axis may have a programmatic offset for the next layout.
-                    if !delta_y.is_zero() {
-                        scroll_offset.y = (scroll_offset.y + PrecisePixels::from(delta_y))
-                            .clamp(-scroll_max.y, PrecisePixels::ZERO);
+                    // Content that fits on the moved axes leaves the event to the view behind.
+                    let mut scroll_offset = scroll_offset.borrow_mut();
+                    if !(!delta_x.is_zero() && scroll_max.x > PrecisePixels::ZERO
+                        || !delta_y.is_zero() && scroll_max.y > PrecisePixels::ZERO)
+                    {
+                        return;
                     }
-                    if !delta_x.is_zero() {
-                        scroll_offset.x = (scroll_offset.x + PrecisePixels::from(delta_x))
-                            .clamp(-scroll_max.x, PrecisePixels::ZERO);
+                    window.scroll_claimed = true;
+                    let mut ongoing_scroll = ongoing_scroll.borrow_mut();
+                    let old_scroll_offset = *scroll_offset;
+                    if wheel {
+                        let now = cx.background_executor().now();
+                        let mut offset = scroll_offset.map(Pixels::from);
+                        ongoing_scroll.glide_by(&mut offset, point(delta_x, delta_y), now);
+                        *scroll_offset = offset.map(PrecisePixels::from);
+                    } else {
+                        // A touchpad is already a continuous stream: 1:1, never eased.
+                        ongoing_scroll.stop_glide();
+                        // A stationary axis may have a programmatic offset for the next layout.
+                        if !delta_y.is_zero() {
+                            scroll_offset.y = (scroll_offset.y + PrecisePixels::from(delta_y))
+                                .clamp(-scroll_max.y, PrecisePixels::ZERO);
+                        }
+                        if !delta_x.is_zero() {
+                            scroll_offset.x = (scroll_offset.x + PrecisePixels::from(delta_x))
+                                .clamp(-scroll_max.x, PrecisePixels::ZERO);
+                        }
                     }
-                    if *scroll_offset != old_scroll_offset {
+                    if *scroll_offset != old_scroll_offset || wheel {
                         cx.notify(current_view);
                     }
                 }
@@ -6531,6 +6582,11 @@ mod tests {
             ..Default::default()
         });
         cx.run_frame();
+        if !delta.precise() {
+            // A wheel step glides: let it run to its end.
+            cx.executor().advance_clock(Duration::from_millis(400));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
         cx.debug_bounds("content").unwrap().origin
     }
 
@@ -6559,7 +6615,7 @@ mod tests {
                 (horizontal, point(-10., 0.)),
                 (vertical, point(-10., 0.)),
                 (mostly_y, point(-4., 0.)),
-                (wheel, point(-20., 0.)),
+                (wheel, point(-40., 0.)),
                 (page_x, point(-100., 0.)),
             ],
         );
@@ -6587,7 +6643,7 @@ mod tests {
             &[
                 (horizontal, point(0., 0.)),
                 (mostly_x, point(0., 0.)),
-                (wheel, point(0., -20.)),
+                (wheel, point(0., -40.)),
                 (page_x, point(0., 0.)),
             ],
         );
@@ -6631,7 +6687,7 @@ mod tests {
             (
                 TouchPhase::Moved,
                 ScrollDelta::Lines(point(-1., -1.)),
-                point(-34., -34.),
+                point(-54., -54.),
             ),
         ] {
             assert_eq!(
@@ -6679,7 +6735,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn scroll_bubbles_to_parent_at_child_boundary(cx: &mut TestAppContext) {
+    fn scroll_stays_with_the_inner_view_at_its_boundary(cx: &mut TestAppContext) {
         struct Nested;
 
         impl Render for Nested {
@@ -6701,7 +6757,8 @@ mod tests {
         }
 
         let (_, ref mut cx) = cx.add_window_view(|_, _| Nested);
-        for (delta, outer, inner) in [(-20., -20., -20.), (-10., -30., -20.), (10., -20., -10.)] {
+        // The innermost scrollable view keeps the event even at its end; the outer one stays put.
+        for (delta, outer, inner) in [(-20., 0., -20.), (-10., 0., -20.), (10., 0., -10.)] {
             let content = scroll_content(
                 cx,
                 ScrollDelta::Pixels(point(px(0.), px(delta))),
@@ -6877,6 +6934,125 @@ mod tests {
         assert_eq!(element_width.get(), px(20.), "active style while pressed");
         release(cx, point(px(5.), px(5.)));
         assert_eq!(element_width.get(), px(10.));
+    }
+
+    #[gpui::test]
+    fn a_wheel_notch_glides_the_innermost_view_with_room_and_leaves_the_rest(
+        cx: &mut TestAppContext,
+    ) {
+        struct Nested {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+            fits: ScrollHandle,
+        }
+
+        impl Render for Nested {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("outer")
+                        .h(px(300.))
+                        .w(px(100.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.outer)
+                        .child(
+                            div()
+                                .id("inner")
+                                .h(px(100.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.inner)
+                                .child(div().h(px(1000.))),
+                        )
+                        .child(
+                            div()
+                                .id("fits")
+                                .h(px(100.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.fits)
+                                .child(div().h(px(50.))),
+                        )
+                        .child(div().h(px(2000.))),
+                )
+            }
+        }
+
+        let (outer, inner, fits) = (
+            ScrollHandle::new(),
+            ScrollHandle::new(),
+            ScrollHandle::new(),
+        );
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (outer, inner, fits) = (outer.clone(), inner.clone(), fits.clone());
+                move |_, _| Nested { outer, inner, fits }
+            })
+            .into();
+        let frame = |cx: &mut TestAppContext, ms: u64| {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        let notch = |cx: &mut TestAppContext, y: f32| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    ScrollEvent {
+                        position: point(px(50.), px(y)),
+                        delta: ScrollDelta::Lines(point(0., -3.)),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+        };
+        frame(cx, 0);
+
+        // Over the inner list: it glides, eased, 120 px in 200 ms; the page stays.
+        notch(cx, 50.);
+        frame(cx, 100);
+        let halfway = inner.offset().y;
+        assert!(halfway < px(-10.) && halfway > px(-110.), "{halfway:?}");
+        frame(cx, 120);
+        assert_eq!(inner.offset().y, px(-120.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        // A notch during a glide adds to its target.
+        notch(cx, 50.);
+        frame(cx, 50);
+        notch(cx, 50.);
+        frame(cx, 400);
+        assert_eq!(inner.offset().y, px(-360.));
+
+        // A press stops a glide where it is.
+        notch(cx, 50.);
+        frame(cx, 60);
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(50.), px(50.)),
+                    button: MouseButton::Left,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        let held = inner.offset().y;
+        frame(cx, 400);
+        assert_eq!(inner.offset().y, held);
+        assert!(held > px(-480.), "{held:?}");
+
+        // Content that fits leaves the wheel to the page behind it.
+        notch(cx, 150.);
+        frame(cx, 400);
+        assert_eq!(fits.offset().y, px(0.));
+        assert_eq!(outer.offset().y, px(-120.));
     }
 
     struct ContentSizedGrid;

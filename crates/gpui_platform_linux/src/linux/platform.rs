@@ -40,6 +40,12 @@ use gpui::{BackgroundExecutor, Pixels, Point, px};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
 
+/// With no window left, the GPU device and the driver memory, threads and file descriptors
+/// behind it (about 30 MB, 5 threads and 30 fds on NVIDIA) are released after this long. The
+/// next window creates them again, which costs it about 115 ms.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) const GPU_IDLE: Duration = Duration::from_secs(600);
+
 // Values match the defaults on GTK.
 // Taken from https://github.com/GNOME/gtk/blob/main/gtk/gtksettings.c#L320
 #[cfg(any(feature = "wayland", feature = "x11"))]

@@ -87,7 +87,7 @@ use super::{
 };
 
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, IMAGE_DROP_MIME_TYPES, LinuxCommon, LinuxKeyboardLayout,
+    DOUBLE_CLICK_INTERVAL, GPU_IDLE, IMAGE_DROP_MIME_TYPES, LinuxCommon, LinuxKeyboardLayout,
     PIPE_READ_TIMEOUT, SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names,
     get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
     keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
@@ -361,6 +361,8 @@ pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
     globals: Globals,
     pub(super) gpu_context: GpuContext,
+    /// The pending release of `gpu_context`, armed when the last window closes.
+    gpu_release: Option<RegistrationToken>,
     pub(super) compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
@@ -807,6 +809,25 @@ impl WaylandClientStatePtr {
         {
             state.cursor_hidden_window = Some(window);
         }
+        if state.windows.is_empty() {
+            if let Some(token) = state.gpu_release.take() {
+                state.loop_handle.remove(token);
+            }
+            let this = self.clone();
+            state.gpu_release = state
+                .loop_handle
+                .insert_source(Timer::from_duration(GPU_IDLE), move |_, _, _| {
+                    if let Some(client) = this.0.upgrade() {
+                        let mut state = client.borrow_mut();
+                        state.gpu_release = None;
+                        if state.windows.is_empty() {
+                            state.gpu_context.borrow_mut().take();
+                        }
+                    }
+                    TimeoutAction::Drop
+                })
+                .log_err();
+        }
     }
 }
 
@@ -1052,6 +1073,7 @@ impl WaylandConnection {
             serial_tracker: SerialTracker::new(),
             globals,
             gpu_context,
+            gpu_release: None,
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,

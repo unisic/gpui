@@ -223,6 +223,8 @@ pub(crate) struct X11ClientState {
     pub(crate) pinch_scale: f32,
 
     pub(crate) gpu_context: GpuContext,
+    /// The pending release of `gpu_context`, armed when the last window closes.
+    gpu_release: Option<RegistrationToken>,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
 
     pub(crate) scale_factor: f32,
@@ -303,6 +305,28 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        if state.windows.is_empty() {
+            if let Some(token) = state.gpu_release.take() {
+                state.loop_handle.remove(token);
+            }
+            let this = self.clone();
+            state.gpu_release = state
+                .loop_handle
+                .insert_source(
+                    calloop::timer::Timer::from_duration(crate::linux::GPU_IDLE),
+                    move |_, _, _| {
+                        if let Some(client) = this.get_client() {
+                            let mut state = client.0.borrow_mut();
+                            state.gpu_release = None;
+                            if state.windows.is_empty() {
+                                state.gpu_context.borrow_mut().take();
+                            }
+                        }
+                        calloop::timer::TimeoutAction::Drop
+                    },
+                )
+                .log_err();
+        }
     }
 
     /// Starts an XDND drag of `payload` from `x_window`, whose pointer button is down: the
@@ -610,6 +634,7 @@ impl X11Connection {
                 current_count: 0,
                 pinch_scale: 1.0,
                 gpu_context: Rc::new(RefCell::new(None)),
+                gpu_release: None,
                 compositor_gpu,
                 scale_factor,
 

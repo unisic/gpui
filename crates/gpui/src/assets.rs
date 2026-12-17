@@ -119,6 +119,8 @@ impl ImageId {
 pub struct RenderImageParams {
     pub image_id: ImageId,
     pub frame_index: usize,
+    /// How many times the frame was halved before it went into the atlas.
+    pub level: u8,
 }
 
 /// Tightly packed, straight-alpha BGRA8 pixels in top-to-bottom row order.
@@ -215,6 +217,9 @@ pub struct RenderImage {
     /// The parsed SVG this image was rasterized from, if any, so it can be
     /// rasterized again at the size it is painted at.
     pub(crate) svg: Option<Arc<ParsedSvg>>,
+    /// Decoded once by the image loader and kept, so it may be shrunk on the CPU when drawn
+    /// small. An image the app builds itself may change every frame and is drawn as given.
+    pub(crate) minify: bool,
     data: SmallVec<[ImageFrame; 1]>,
 }
 
@@ -224,6 +229,7 @@ impl PartialEq for RenderImage {
             id,
             scale_factor: _,
             svg: _,
+            minify: _,
             data: _,
         } = self;
         *id == other.id
@@ -243,6 +249,7 @@ impl RenderImage {
             id: ImageId::next(),
             scale_factor: 1.0,
             svg: None,
+            minify: false,
             data,
         }
     }

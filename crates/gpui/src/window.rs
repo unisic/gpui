@@ -5890,7 +5890,8 @@ impl Window {
         }
 
         let svg_size = svg_bounds.map(|bounds| bounds.size.map(DevicePixels::from));
-        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
+        let target = image_bounds.size.scale(self.scale_factor());
+        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size, target)? else {
             return Ok(());
         };
 

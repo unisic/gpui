@@ -92,7 +92,8 @@ impl Asset for ImageAssetLoader {
                 }
             };
 
-            if let Some(image) = decoder.decode(&bytes, None, ImageDecodeLimits::default())? {
+            if let Some(mut image) = decoder.decode(&bytes, None, ImageDecodeLimits::default())? {
+                image.minify = true;
                 Ok(Arc::new(image))
             } else if let Resource::Path(path) = source {
                 let svg = svg_renderer

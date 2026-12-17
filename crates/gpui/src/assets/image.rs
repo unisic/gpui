@@ -67,7 +67,10 @@ impl Image {
                 Some(&self.format),
                 crate::ImageDecodeLimits::default(),
             )?
-            .map(Arc::new)
+            .map(|mut image| {
+                image.minify = true;
+                Arc::new(image)
+            })
             .ok_or_else(|| anyhow::anyhow!("unsupported image format: {:?}", self.format))
     }
 

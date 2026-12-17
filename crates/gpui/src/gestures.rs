@@ -45,9 +45,162 @@ fn movements_oppose(left: Point<Pixels>, right: Point<Pixels>) -> bool {
 pub struct OngoingScroll {
     last_event: Option<Instant>,
     axis: Option<Axis>,
+    /// How far the view could scroll when it was last laid out.
+    pub(crate) max: Point<Pixels>,
+    glide: Option<Glide>,
+}
+
+/// One wheel line in pixels. Every platform sends three lines a notch, so a
+/// notch is 120 px, Chromium's distance on Linux (`kWheelScrollAmount`).
+pub(crate) const WHEEL_LINE: Pixels = px(40.);
+
+/// A wheel notch's eased scroll, matched to Chromium: cubic-bezier(0.42, y1,
+/// 0.58, 1) over 200 ms for one notch, shortening to 100 ms for 480 px still to
+/// go. A notch during a glide adds its distance to the target and the new
+/// segment starts at the speed the view already has.
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+    from: Point<Pixels>,
+    target: Point<Pixels>,
+    /// Where the last tick put the view: anything else means someone else
+    /// moved it, and the glide yields instead of fighting over it.
+    written: Point<Pixels>,
+    start: Instant,
+    dur_ms: f32,
+    y1: f32,
+}
+
+fn bezier(p1: f32, p2: f32, s: f32) -> f32 {
+    ((1. - 3. * p2 + 3. * p1) * s + (3. * p2 - 6. * p1)) * s * s + 3. * p1 * s
+}
+
+fn bezier_slope(p1: f32, p2: f32, s: f32) -> f32 {
+    (3. * (1. - 3. * p2 + 3. * p1) * s + 2. * (3. * p2 - 6. * p1)) * s + 3. * p1
+}
+
+/// The curve's parameter at time fraction `u`; x is monotonic, so bisection.
+fn bezier_param(u: f32) -> f32 {
+    let (mut lo, mut hi, mut s) = (0., 1., u);
+    for _ in 0..24 {
+        s = (lo + hi) / 2.;
+        if bezier(0.42, 0.58, s) < u {
+            lo = s;
+        } else {
+            hi = s;
+        }
+    }
+    s
+}
+
+fn major(delta: Point<Pixels>) -> f32 {
+    f32::from(if delta.x.abs() > delta.y.abs() {
+        delta.x
+    } else {
+        delta.y
+    })
+}
+
+fn clamp_offset(offset: Point<Pixels>, max: Point<Pixels>) -> Point<Pixels> {
+    point(
+        offset.x.clamp(-max.x, px(0.)),
+        offset.y.clamp(-max.y, px(0.)),
+    )
+}
+
+/// Only an axis with room counts: one that never scrolls keeps a stale value.
+fn moved(a: Point<Pixels>, b: Point<Pixels>, max: Point<Pixels>) -> bool {
+    (max.y > px(0.) && (a.y - b.y).abs() > px(1.)) || (max.x > px(0.) && (a.x - b.x).abs() > px(1.))
+}
+
+impl Glide {
+    fn fraction(&self, now: Instant) -> f32 {
+        now.saturating_duration_since(self.start).as_secs_f32() * 1000. / self.dur_ms
+    }
+
+    /// Signed speed along the main axis, px/ms, at time fraction `u`.
+    fn velocity(&self, u: f32) -> f32 {
+        let s = bezier_param(u);
+        let dx = bezier_slope(0.42, 0.58, s);
+        let slope = if dx > 1e-6 {
+            bezier_slope(self.y1, 1., s) / dx
+        } else {
+            0.
+        };
+        slope * major(self.target - self.from) / self.dur_ms
+    }
 }
 
 impl OngoingScroll {
+    /// Starts a glide by `delta` from `offset`, or retargets the running one.
+    pub(crate) fn glide_by(
+        &mut self,
+        offset: &mut Point<Pixels>,
+        delta: Point<Pixels>,
+        now: Instant,
+    ) {
+        let max = self.max;
+        let (speed, base) = match self.glide.filter(|g| !moved(*offset, g.written, max)) {
+            Some(g) => (g.velocity(g.fraction(now).min(1.)), g.target),
+            None => (0., *offset),
+        };
+        let target = clamp_offset(base + delta, max);
+        let from = *offset;
+        let rest = major(target - from);
+        if rest.abs() < 0.5 {
+            self.glide = None;
+            *offset = target;
+            return;
+        }
+        let mut dur_ms = (12. - (rest.abs() - 120.) / 60.).clamp(6., 12.) * 1000. / 60.;
+        // A fast glide does not slow down to cover a short rest.
+        if speed * rest > 0. {
+            dur_ms = dur_ms.min(rest / speed * 2.5);
+        }
+        let dur_ms = dur_ms.max(16.);
+        let slope = (speed * dur_ms / rest).clamp(-1000., 1000.);
+        self.glide = Some(Glide {
+            from,
+            target,
+            written: from,
+            start: now,
+            dur_ms,
+            y1: 0.42 * slope,
+        });
+    }
+
+    /// Moves `offset` along the running glide, re-clamping its target to `max`
+    /// (content that shrinks mid-glide). True while it still runs.
+    pub(crate) fn tick(
+        &mut self,
+        offset: &mut Point<Pixels>,
+        max: Point<Pixels>,
+        now: Instant,
+    ) -> bool {
+        self.max = max;
+        let Some(glide) = self.glide.as_mut() else {
+            return false;
+        };
+        if moved(*offset, glide.written, max) {
+            self.glide = None;
+            return false;
+        }
+        glide.target = clamp_offset(glide.target, max);
+        let u = glide.fraction(now);
+        if u >= 1. {
+            *offset = glide.target;
+            self.glide = None;
+            return false;
+        }
+        let p = bezier(glide.y1, 1., bezier_param(u));
+        *offset = glide.from + (glide.target - glide.from) * p;
+        glide.written = *offset;
+        true
+    }
+
+    pub(crate) fn stop_glide(&mut self) {
+        self.glide = None;
+    }
+
     /// Filters the given delta to the dominant axis of the current scroll gesture.
     ///
     /// Gestures are delimited by their touch phase when available, with a timeout

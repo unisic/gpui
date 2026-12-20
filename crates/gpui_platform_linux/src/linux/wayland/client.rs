@@ -4,7 +4,7 @@ use std::{
     hash::Hash,
     ops::Range,
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
+        fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
@@ -103,7 +103,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
+    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, DragImage, ExternalDragPayload,
     FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke,
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
@@ -522,6 +522,63 @@ pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    icon: Option<DragIcon>,
+}
+
+/// The surface showing a [`DragImage`] under the pointer during an outbound drag.
+struct DragIcon {
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+}
+
+impl DragIcon {
+    /// A surface for `image`, still without contents: it gets them in [`Self::show`] once it
+    /// has the drag icon role.
+    fn new(globals: &Globals, image: &DragImage) -> anyhow::Result<Self> {
+        let size = image.bgra().len();
+        // SAFETY: The name is a nul-terminated string and the flags are valid.
+        let fd = unsafe { libc::memfd_create(c"gpui-drag-icon".as_ptr(), libc::MFD_CLOEXEC) };
+        anyhow::ensure!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+        // SAFETY: `fd` was just created and nothing else owns it.
+        let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        std::io::Write::write_all(&mut file, image.bgra())?;
+        let pool = globals
+            .shm
+            .create_pool(file.as_fd(), size as i32, &globals.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            image.width() as i32,
+            image.height() as i32,
+            image.width() as i32 * 4,
+            wl_shm::Format::Argb8888,
+            &globals.qh,
+            (),
+        );
+        // The buffer keeps the memory mapped; the pool and the file are no longer needed.
+        pool.destroy();
+        let surface = globals.compositor.create_surface(&globals.qh, ());
+        Ok(Self { surface, buffer })
+    }
+
+    /// Puts the image on the surface, centered on the pointer.
+    fn show(&self, image: &DragImage) {
+        let (x, y) = (-(image.width() as i32) / 2, -(image.height() as i32) / 2);
+        // From version 5 the offset is its own request and `attach` must not carry it.
+        if self.surface.version() >= wl_surface::REQ_OFFSET_SINCE {
+            self.surface.offset(x, y);
+            self.surface.attach(Some(&self.buffer), 0, 0);
+        } else {
+            self.surface.attach(Some(&self.buffer), x, y);
+        }
+        self.surface
+            .damage(0, 0, image.width() as i32, image.height() as i32);
+        self.surface.commit();
+    }
+
+    fn destroy(self) {
+        self.surface.destroy();
+        self.buffer.destroy();
+    }
 }
 
 struct ClickState {
@@ -688,12 +745,33 @@ impl WaylandClientStatePtr {
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         source.set_actions(DndAction::Copy | DndAction::Move);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        let icon = paths.image().and_then(|image| {
+            DragIcon::new(&state.globals, image)
+                .context("drag icon")
+                .log_err()
+                .map(|icon| (icon, image))
+        });
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            icon.as_ref().map(|(icon, _)| &icon.surface),
+            serial.as_raw(),
+        );
+        if let Some((icon, image)) = &icon {
+            icon.show(image);
+        }
 
+        if let Some(previous) = state.external_drag.take() {
+            previous.source.destroy();
+            if let Some(icon) = previous.icon {
+                icon.destroy();
+            }
+        }
         state.external_drag = Some(ExternalDrag {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            icon: icon.map(|(icon, _)| icon),
         });
         true
     }
@@ -3169,6 +3247,9 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                     return;
                 };
                 external_drag.source.destroy();
+                if let Some(icon) = external_drag.icon {
+                    icon.destroy();
+                }
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Ended);
                 drop(state);

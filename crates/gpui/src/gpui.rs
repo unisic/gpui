@@ -206,7 +206,7 @@ pub use inspector::{Inspector, InspectorElementPath, InspectorRenderer, inspecto
 pub use interactive::ScrollWheelEvent;
 pub use interactive::{
     BackGestureEvent, BackGesturePhase, ClickEvent, ExternalData, ExternalDragPayload,
-    ExternalPaths, FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
+    DragImage, ExternalPaths, FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LongPressEvent, ModifiersChangedEvent, MouseButton,
     MouseClickEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, NavigationDirection, PinchEvent, PlatformInput,

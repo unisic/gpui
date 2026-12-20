@@ -10,7 +10,7 @@ use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId, DragImage,
     ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
@@ -2633,9 +2633,17 @@ impl PlatformWindow for MacWindow {
             // AppKit keeps this frame's distance from the event's location as the drag image's
             // offset from the cursor, so it has to stay anchored on `event`.
             let location: NSPoint = msg_send![event, locationInWindow];
+            // The caller's picture, if any, replaces the file type icons.
+            let image = paths
+                .image()
+                .and_then(|image| ns_drag_image(image).map(|ns| (ns, image)));
+            let size = image.as_ref().map_or(NSSize::new(32., 32.), |(_, image)| {
+                NSSize::new(image.width() as f64, image.height() as f64)
+            });
+            let image = image.map(|(ns, _)| ns);
             let frame = NSRect::new(
-                NSPoint::new(location.x - 16., location.y - 16.),
-                NSSize::new(32., 32.),
+                NSPoint::new(location.x - size.width / 2., location.y - size.height / 2.),
+                size,
             );
 
             for (path, is_directory) in paths.entries() {
@@ -2667,10 +2675,17 @@ impl PlatformWindow for MacWindow {
                     .extension()
                     .and_then(|extension| extension.to_str())
                     .map(String::from);
+                let image = image.clone();
                 let provider = RcBlock::new(move || {
                     let component = NSDraggingImageComponent::draggingImageComponentWithKey(
                         NSDraggingImageComponentIconKey,
                     );
+                    if let Some(image) = &image {
+                        component.setContents(Some(&**image));
+                        component.setFrame(NSRect::new(NSPoint::new(0., 0.), size));
+                        let components = NSArray::from_slice(&[&*component]);
+                        return NonNull::new_unchecked(Retained::autorelease_return(components));
+                    }
                     let workspace = NSWorkspace::sharedWorkspace();
                     let content_type = if is_directory {
                         UTTypeFolder.retain()
@@ -4715,5 +4730,47 @@ mod tests {
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
         }
+    }
+}
+
+/// An `NSImage` of `image`'s pixels, one point per pixel.
+fn ns_drag_image(image: &DragImage) -> Option<Retained<AnyObject>> {
+    let (width, height) = (image.width() as NSInteger, image.height() as NSInteger);
+    // SAFETY: The representation is created with its own buffer of `width * height` 4-byte
+    // pixels and rows of `width * 4` bytes, which is `image.bgra().len()`, so the writes stay
+    // within `bitmapData`. Both objects are owned by the `Retained`s that wrap them.
+    unsafe {
+        let rep: *mut AnyObject = msg_send![class!(NSBitmapImageRep), alloc];
+        let rep: *mut AnyObject = msg_send![
+            rep,
+            initWithBitmapDataPlanes: ptr::null_mut::<*mut u8>(),
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8 as NSInteger,
+            samplesPerPixel: 4 as NSInteger,
+            hasAlpha: Bool::YES,
+            isPlanar: Bool::NO,
+            colorSpaceName: &*NSString::from_str("NSDeviceRGBColorSpace"),
+            bytesPerRow: width * 4,
+            bitsPerPixel: 32 as NSInteger
+        ];
+        let rep = Retained::from_raw(rep)?;
+        let data: *mut u8 = msg_send![&*rep, bitmapData];
+        if data.is_null() {
+            return None;
+        }
+        let pixels = std::slice::from_raw_parts_mut(data, image.bgra().len());
+        // The representation's default layout is RGBA with premultiplied alpha.
+        for (from, to) in image.bgra().chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+            to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
+        }
+        let ns_image: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        let ns_image: *mut AnyObject = msg_send![
+            ns_image,
+            initWithSize: NSSize::new(width as f64, height as f64)
+        ];
+        let ns_image = Retained::from_raw(ns_image)?;
+        let _: () = msg_send![&*ns_image, addRepresentation: &*rep];
+        Some(ns_image)
     }
 }

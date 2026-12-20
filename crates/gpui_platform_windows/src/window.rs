@@ -202,7 +202,7 @@ struct WindowsWindowState {
     mouse_position: Cell<Point<Pixels>>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
-    pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    pending_external_drag: RefCell<Option<(Owned<HGLOBAL>, Option<DragImage>)>>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -1429,7 +1429,9 @@ impl PlatformWindow for WindowsWindow {
                 return false;
             }
         };
-        self.state.pending_external_drag.replace(Some(global));
+        self.state
+            .pending_external_drag
+            .replace(Some((global, paths.image().cloned())));
         // SAFETY: `self.hwnd` is this window's handle, and the message carries no pointers.
         let posted = unsafe {
             PostMessageW(
@@ -1714,8 +1716,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 }
 
-/// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
-fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
+/// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`],
+/// showing `image` under the pointer when there is one.
+fn start_file_drag(
+    hwnd: HWND,
+    global: Owned<HGLOBAL>,
+    image: Option<DragImage>,
+) -> Result<DROPEFFECT> {
     // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
     // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
     // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
@@ -1739,6 +1746,11 @@ fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
         // `SetData` took ownership of the handle and frees it when the data object is released.
         // Dropping `global` would free it while drop targets can still read it.
         std::mem::forget(global);
+        if let Some(image) = image {
+            set_drag_image(&data_object, &image)
+                .context("drag image")
+                .log_err();
+        }
         Ok(SHDoDragDrop(
             Some(hwnd),
             &data_object,
@@ -1746,6 +1758,52 @@ fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
             DROPEFFECT_COPY,
         )?)
     }
+}
+
+/// Hands `image` to the shell, which draws it under the pointer for drags of `data_object`.
+fn set_drag_image(data_object: &IDataObject, image: &DragImage) -> Result<()> {
+    let (width, height) = (image.width() as i32, image.height() as i32);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Negative: the rows run from the top, as in `image`.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: `info` describes a 32-bit top-down bitmap of `width * height` pixels, which is
+    // `image.bgra().len()` bytes, so the copy stays within the section `bits` points to. On
+    // success `InitializeFromBitmap` owns the bitmap; on failure it is deleted here.
+    unsafe {
+        let helper: IDragSourceHelper =
+            CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)?;
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        std::ptr::copy_nonoverlapping(image.bgra().as_ptr(), bits.cast::<u8>(), image.bgra().len());
+        let drag_image = SHDRAGIMAGE {
+            sizeDragImage: SIZE {
+                cx: width,
+                cy: height,
+            },
+            ptOffset: POINT {
+                x: width / 2,
+                y: height / 2,
+            },
+            hbmpDragImage: bitmap,
+            // No color key: the bitmap's alpha decides what shows.
+            crColorKey: COLORREF(u32::MAX),
+        };
+        if let Err(error) = helper.InitializeFromBitmap(&drag_image, data_object) {
+            let _ = DeleteObject(bitmap.into());
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {

@@ -858,7 +858,60 @@ pub enum ExternalDragPayload {
 /// Paths handed to the platform for a native file drag. Directory metadata is
 /// provided by the caller to avoid querying it when the platform drag starts.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
-pub struct FileDragPaths(SmallVec<[(PathBuf, bool); 2]>);
+pub struct FileDragPaths {
+    entries: SmallVec<[(PathBuf, bool); 2]>,
+    image: Option<DragImage>,
+}
+
+/// The picture a native file drag shows under the pointer, centered on it, instead of the
+/// platform's generic file icon.
+#[derive(Clone, Eq, PartialEq)]
+pub struct DragImage {
+    width: u32,
+    height: u32,
+    bgra: Arc<[u8]>,
+}
+
+impl DragImage {
+    /// The most pixels on either side; a platform drag image is a thumbnail, not a picture.
+    pub const MAX_SIDE: u32 = 512;
+
+    /// An image from 32-bit BGRA pixels with premultiplied alpha, rows from the top.
+    /// Returns `None` when `bgra` is not `width * height * 4` bytes long, or when either side
+    /// is zero or over [`Self::MAX_SIDE`].
+    pub fn new(width: u32, height: u32, bgra: Arc<[u8]>) -> Option<Self> {
+        let sides = 1..=Self::MAX_SIDE;
+        (sides.contains(&width)
+            && sides.contains(&height)
+            && bgra.len() == width as usize * height as usize * 4)
+            .then_some(Self {
+                width,
+                height,
+                bgra,
+            })
+    }
+
+    /// The width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The pixels: BGRA, premultiplied alpha, rows from the top.
+    pub fn bgra(&self) -> &[u8] {
+        &self.bgra
+    }
+}
+
+impl std::fmt::Debug for DragImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DragImage({}x{})", self.width, self.height)
+    }
+}
 
 impl FileDragPaths {
     /// Creates a native file-drag payload from paths paired with whether each path is a directory.
@@ -867,28 +920,41 @@ impl FileDragPaths {
     /// application receiving the drop would resolve them against its own. Paths that can't be
     /// resolved, such as empty ones, are left out.
     pub fn new(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Self {
-        Self(
-            entries
-                .into_iter()
-                .filter_map(|(path, is_directory)| {
-                    if path.is_absolute() {
-                        return Some((path, is_directory));
+        let entries = entries
+            .into_iter()
+            .filter_map(|(path, is_directory)| {
+                if path.is_absolute() {
+                    return Some((path, is_directory));
+                }
+                match std::path::absolute(&path) {
+                    Ok(path) => Some((path, is_directory)),
+                    Err(error) => {
+                        log::warn!("left out file drag path {path:?}: {error}");
+                        None
                     }
-                    match std::path::absolute(&path) {
-                        Ok(path) => Some((path, is_directory)),
-                        Err(error) => {
-                            log::warn!("left out file drag path {path:?}: {error}");
-                            None
-                        }
-                    }
-                })
-                .collect(),
-        )
+                }
+            })
+            .collect();
+        Self {
+            entries,
+            image: None,
+        }
+    }
+
+    /// Shows `image` under the pointer while the platform drags the files.
+    pub fn with_image(mut self, image: DragImage) -> Self {
+        self.image = Some(image);
+        self
     }
 
     /// The dragged paths, each paired with whether it is a directory. Every path is absolute.
     pub fn entries(&self) -> &[(PathBuf, bool)] {
-        &self.0
+        &self.entries
+    }
+
+    /// The picture to show under the pointer, if the caller gave one.
+    pub fn image(&self) -> Option<&DragImage> {
+        self.image.as_ref()
     }
 }
 

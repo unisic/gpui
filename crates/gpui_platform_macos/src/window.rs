@@ -2078,7 +2078,11 @@ impl PlatformWindow for MacWindow {
             } else if this.blurred_view.is_none() {
                 let content_view: *mut AnyObject = msg_send![this.native_window, contentView];
                 let frame: NSRect = msg_send![content_view, bounds];
-                let blur_view: *mut AnyObject = msg_send![BLURRED_VIEW_CLASS, alloc];
+                // macOS 26 and later draw Liquid Glass, which refracts what is behind the
+                // window as well as blurring it; earlier systems only have the plain blur.
+                let class =
+                    AnyClass::get(c"NSGlassEffectView").map_or(BLURRED_VIEW_CLASS, ptr::from_ref);
+                let blur_view: *mut AnyObject = msg_send![class, alloc];
                 let blur_view: *mut AnyObject = msg_send![blur_view, initWithFrame: frame];
                 let _: () = msg_send![blur_view, setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
                         | NSAutoresizingMaskOptions::ViewHeightSizable];

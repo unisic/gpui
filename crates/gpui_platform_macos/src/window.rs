@@ -722,6 +722,10 @@ struct MacWindowState {
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
     native_views: native_views::NativeViews,
+    // `set_input_region`: the rectangles that take the pointer, and the timer that lets
+    // the window take it only while the pointer is over one of them.
+    input_region: Option<Vec<Bounds<Pixels>>>,
+    input_poll: Option<Retained<AnyObject>>,
 }
 
 impl MacWindowState {
@@ -1068,6 +1072,11 @@ impl MacWindow {
                 if titlebar.appears_transparent {
                     style_mask |= NSWindowStyleMask::FullSizeContentView;
                 }
+            } else if matches!(kind, WindowKind::PopUp) {
+                // A titled window draws a rim and a rectangular shadow round its frame, which a
+                // popup shaped by its own transparent content (an on-screen display, an
+                // overlay) must not show. The panel class can still become key.
+                style_mask = NSWindowStyleMask::Borderless;
             } else {
                 style_mask = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
             }
@@ -1243,6 +1252,8 @@ impl MacWindow {
                     toggle_tab_bar_callback: None,
                     activated_least_once: false,
                     closed: Arc::new(AtomicBool::new(false)),
+                    input_region: None,
+                    input_poll: None,
                     accesskit_adapter: None,
                     sheet_parent: None,
                     native_views: native_views::NativeViews::default(),
@@ -1356,6 +1367,17 @@ impl MacWindow {
                     add_mouse_tracking_area(tracking_view);
 
                     let _: () = msg_send![native_window, setLevel: NSPopUpWindowLevel];
+                    // A panel hides whenever its app is not the active one: an overlay (the
+                    // recording frame, an on-screen display) stays up while another app is used.
+                    let _: () = msg_send![native_window, setHidesOnDeactivate: Bool::NO];
+                    // NSWindowSharingNone: the overlays (recording frame, on-screen display,
+                    // capture card) stay out of every recording and screenshot of the screen.
+                    let _: () = msg_send![native_window, setSharingType: 0usize];
+                    // AppKit would shadow the whole near-clear frame, a dark outline beyond
+                    // the content; the content draws its own shadow.
+                    if !style_mask.contains(NSWindowStyleMask::Titled) {
+                        let _: () = msg_send![native_window, setHasShadow: Bool::NO];
+                    }
                     let _: () = msg_send![
                         native_window,
                         setAnimationBehavior: NSWindowAnimationBehavior::UtilityWindow
@@ -1505,6 +1527,11 @@ impl Drop for MacWindow {
         // the adapter here so the native view, its `CAMetalLayer` and the
         // renderer's command queue are actually released with the window.
         drop(this.accesskit_adapter.take());
+        if let Some(timer) = this.input_poll.take() {
+            unsafe {
+                let _: () = msg_send![&*timer, invalidate];
+            }
+        }
         this.drawable.discard();
         this.renderer.destroy();
         let window = this.native_window;
@@ -1531,6 +1558,27 @@ impl Drop for MacWindow {
                 }
             })
             .detach();
+    }
+}
+
+/// Lets the pointer through `state`'s window unless it is over its input region.
+fn pass_pointer(state: &Mutex<MacWindowState>) {
+    let lock = state.lock();
+    let Some(region) = &lock.input_region else { return };
+    let window = lock.native_window;
+    unsafe {
+        let at: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let frame: NSRect = msg_send![window, frame];
+        let content: NSRect = msg_send![window, contentRectForFrameRect: frame];
+        // Screen points grow up from the bottom; the window's content grows down from its top.
+        let x = px((at.x - content.origin.x) as f32);
+        let y = px((content.origin.y + content.size.height - at.y) as f32);
+        let over = region.iter().any(|r| r.contains(&point(x, y)));
+        drop(lock);
+        let through: Bool = msg_send![window, ignoresMouseEvents];
+        if through.as_bool() == over {
+            let _: () = msg_send![window, setIgnoresMouseEvents: Bool::new(!over)];
+        }
     }
 }
 
@@ -2172,6 +2220,69 @@ impl PlatformWindow for MacWindow {
                 }
             })
             .detach();
+    }
+
+    fn set_shown(&self, shown: bool) {
+        // The lock is let go first: ordering a window makes AppKit call its delegate, which
+        // takes it. Hidden, the window leaves the screen at once, as a capture needs: with
+        // its animation on, orderOut fades it out, and a shot 50 ms later still has it.
+        let (window, view) = {
+            let lock = self.0.lock();
+            (lock.native_window, lock.native_view.as_ptr())
+        };
+        unsafe {
+            if shown {
+                let _: () = msg_send![view, setNeedsDisplay: Bool::YES];
+                let _: () = msg_send![window, orderFront: ptr::null_mut::<AnyObject>()];
+            } else {
+                let behavior: NSWindowAnimationBehavior = msg_send![window, animationBehavior];
+                let _: () = msg_send![window, setAnimationBehavior: NSWindowAnimationBehavior::None];
+                let _: () = msg_send![window, orderOut: ptr::null_mut::<AnyObject>()];
+                let _: () = msg_send![window, setAnimationBehavior: behavior];
+            }
+        }
+    }
+
+    /// AppKit has no input shape: a window takes the pointer everywhere or nowhere. With
+    /// rectangles, the window lets the pointer through, and a 30 ms poll of where the
+    /// pointer is takes it back while it is over one: RecordBorderController_win.cpp does
+    /// the same. A window letting the pointer through gets no mouse events to track it by.
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        let mut lock = self.0.lock();
+        lock.input_region = region.filter(|rects| !rects.is_empty()).map(<[_]>::to_vec);
+        let window = lock.native_window;
+        if lock.input_region.is_none() {
+            if let Some(timer) = lock.input_poll.take() {
+                unsafe {
+                    let _: () = msg_send![&*timer, invalidate];
+                }
+            }
+            drop(lock);
+            unsafe {
+                let _: () = msg_send![window, setIgnoresMouseEvents: Bool::new(region.is_some())];
+            }
+            return;
+        }
+        if lock.input_poll.is_none() {
+            let state = Rc::downgrade(&self.0);
+            let block = RcBlock::new(move |_timer: *mut AnyObject| {
+                if let Some(state) = state.upgrade() {
+                    pass_pointer(&state);
+                }
+            });
+            unsafe {
+                let timer: *mut AnyObject = msg_send![
+                    class!(NSTimer),
+                    scheduledTimerWithTimeInterval: 0.03f64,
+                    repeats: Bool::YES,
+                    block: &*block
+                ];
+                let _: () = msg_send![timer, setTolerance: 0.01f64];
+                lock.input_poll = Retained::retain(timer);
+            }
+        }
+        drop(lock);
+        pass_pointer(&self.0);
     }
 
     fn minimize(&self) {

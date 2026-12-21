@@ -209,7 +209,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_change(&self, should_resize_renderer: bool) {
+    pub(super) fn handle_size_change(&self, should_resize_renderer: bool) {
         let Some(device_size) = self.state.sync_geometry() else {
             return;
         };
@@ -862,7 +862,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if !self.hide_title_bar || self.state.is_fullscreen() {
+        if !self.hide_title_bar.get() || self.state.is_fullscreen() {
             return None;
         }
 
@@ -941,7 +941,7 @@ impl WindowsWindowInner {
         // Minimize/Maximize/Close buttons alongside the app's own caption
         // buttons. Return `E_NOINTERFACE` so UIA omits the hidden native
         // titlebar while leaving client-area AccessKit nodes untouched.
-        if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
+        if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar.get(), lparam) {
             return Some(result);
         }
         let result = self.state.a11y.with_adapter(|a11y| {
@@ -959,7 +959,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_create_msg(&self, handle: HWND) -> Option<isize> {
-        if self.hide_title_bar {
+        if self.hide_title_bar.get() {
             notify_frame_changed(handle);
             Some(0)
         } else {
@@ -981,7 +981,7 @@ impl WindowsWindowInner {
         self.state.scale_factor.set(new_scale_factor);
         self.state
             .border_offset
-            .update(handle, new_dpi as u32, self.hide_title_bar)
+            .update(handle, new_dpi as u32, self.hide_title_bar.get())
             .log_err();
 
         self.state
@@ -1087,7 +1087,7 @@ impl WindowsWindowInner {
             Some(WindowControlArea::Drag) | None => None,
         };
 
-        if !self.hide_title_bar {
+        if !self.hide_title_bar.get() {
             // If the OS draws the title bar, we don't need to handle hit test messages.
             return drag_area;
         }
@@ -1260,7 +1260,7 @@ impl WindowsWindowInner {
         // Only app-drawn caption buttons are ours to end. With the OS title bar
         // `DefWindowProc` owns the press, its capture and the action.
         let captured = if button == MouseButton::Left
-            && self.hide_title_bar
+            && self.hide_title_bar.get()
             && let Some(control) = CaptionButton::from_hit(wparam.0 as u32)
         {
             // `DefWindowProc` captures the mouse for the caption press we take
@@ -1333,7 +1333,7 @@ impl WindowsWindowInner {
         };
         // SAFETY: The receiving HWND is live and position is writable.
         unsafe { ScreenToClient(handle, &mut position).ok().log_err() };
-        if button == MouseButton::Right && self.hide_title_bar && wparam.0 == HTCAPTION as usize {
+        if button == MouseButton::Right && self.hide_title_bar.get() && wparam.0 == HTCAPTION as usize {
             let position = logical_point(
                 position.x as f32,
                 position.y as f32,
@@ -1380,7 +1380,7 @@ impl WindowsWindowInner {
                 .update(
                     handle,
                     unsafe { GetDpiForWindow(handle) },
-                    self.hide_title_bar,
+                    self.hide_title_bar.get(),
                 )
                 .log_err();
             // system settings may emit a window message which wants to take the refcell self.state, so drop it

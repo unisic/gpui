@@ -213,7 +213,11 @@ pub(crate) struct WindowsWindowInner {
     state: WindowsWindowState,
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
-    hide_title_bar: bool,
+    /// The system title bar is hidden and the app draws its own (`Decorations::Client`).
+    hide_title_bar: Cell<bool>,
+    /// Opened with a title bar: only such a window follows `request_decorations`, which
+    /// gpui sends every window once it is made, pop-ups and overlays included.
+    titled: bool,
     is_movable: bool,
     is_resizable: bool,
     is_minimizable: bool,
@@ -552,7 +556,8 @@ impl WindowsWindowInner {
             dialog_owner: crate::dialog::DialogOwner::new(hwnd),
             state,
             handle: context.handle,
-            hide_title_bar: context.hide_title_bar,
+            hide_title_bar: Cell::new(context.hide_title_bar),
+            titled: context.titled,
             is_movable: context.is_movable,
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
@@ -625,6 +630,31 @@ impl WindowsWindowInner {
         unsafe { ShowWindowAsync(self.hwnd, command).ok().log_err() };
     }
 
+    /// Applies a changed `hide_title_bar`: WM_NCCALCSIZE runs again while the outer frame
+    /// keeps its place. A frame-only change sends no WM_SIZE, so the new client area is
+    /// reported here, after the caller's frame: gpui asks from inside a draw.
+    fn refit_frame(self: &Rc<Self>) {
+        let this = self.clone();
+        self.resources
+            .executor
+            .spawn(async move {
+                if this.destroyed.get() {
+                    return;
+                }
+                // SAFETY: This task runs on the owning thread of the live window.
+                let dpi = unsafe { GetDpiForWindow(this.hwnd) };
+                this.state
+                    .border_offset
+                    .update(this.hwnd, dpi, this.hide_title_bar.get())
+                    .log_err();
+                let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                // SAFETY: The HWND is live on its owner thread.
+                unsafe { SetWindowPos(this.hwnd, None, 0, 0, 0, 0, flags) }.log_err();
+                this.handle_size_change(true);
+            })
+            .detach();
+    }
+
     fn toggle_fullscreen(self: &Rc<Self>) {
         let this = self.clone();
         self.resources
@@ -650,7 +680,7 @@ impl WindowsWindowInner {
                     let dpi = unsafe { GetDpiForWindow(this.hwnd) };
                     this.state
                         .border_offset
-                        .update(this.hwnd, dpi, this.hide_title_bar)
+                        .update(this.hwnd, dpi, this.hide_title_bar.get())
                         .log_err();
                     if this.state.is_maximized() {
                         this.state.restore.set(Some(Restore::Maximized(frame)));
@@ -720,6 +750,7 @@ struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
+    titled: bool,
     display: WindowsDisplay,
     is_movable: bool,
     is_resizable: bool,
@@ -875,6 +906,7 @@ impl WindowResources {
             inner: None,
             handle,
             hide_title_bar,
+            titled: params.titlebar.is_some(),
             display: if fullscreen { target } else { display },
             is_movable: params.is_movable,
             is_resizable: params.is_resizable,
@@ -1211,6 +1243,21 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_subpixel_rendering_supported(&self) -> bool {
         true
+    }
+
+    fn request_decorations(&self, decorations: WindowDecorations) {
+        let hide = decorations == WindowDecorations::Client;
+        if self.inner.titled && self.inner.hide_title_bar.replace(hide) != hide {
+            self.inner.refit_frame();
+        }
+    }
+
+    fn window_decorations(&self) -> Decorations {
+        if self.inner.hide_title_bar.get() {
+            Decorations::Client { tiling: Tiling::default() }
+        } else {
+            Decorations::Server
+        }
     }
 
     fn set_title(&mut self, title: &str) {

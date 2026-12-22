@@ -889,6 +889,13 @@ impl Platform for MacPlatform {
                 if let Some(prompt) = options.prompt {
                     panel.setPrompt(Some(&NSString::from_str(prompt.as_str())));
                 }
+                // An open panel has no title bar: the message line is where a title shows.
+                if let Some(title) = options.title {
+                    panel.setMessage(Some(&NSString::from_str(title.as_str())));
+                }
+                if let Some(directory) = options.directory {
+                    panel.setDirectoryURL(NSURL::from_directory_path(&directory).as_deref());
+                }
 
                 panel.beginWithCompletionHandler(&handler);
             })

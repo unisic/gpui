@@ -703,6 +703,8 @@ struct MacWindowState {
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
+    // Whether the left button went down as a right one, with ctrl held.
+    ctrl_click: bool,
     // When true, the whole content view is reported as app-owned titlebar content via
     // `_opaqueRectForWindowMoveWhenInTitlebar`, so AppKit does not drag the window from
     // the titlebar or delay titlebar clicks (a delay first observed on macOS 27). Such
@@ -1241,6 +1243,7 @@ impl MacWindow {
                     do_command_handled: None,
                     external_files_dragged: false,
                     first_mouse: false,
+                    ctrl_click: false,
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
                     is_exiting_fullscreen: false,
@@ -3425,6 +3428,15 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             lock.cursor_visible.store(true, Ordering::Relaxed);
         }
 
+        if let PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            modifiers,
+            ..
+        }) = &event
+        {
+            lock.ctrl_click = modifiers.control;
+        }
+
         match &mut event {
             PlatformInput::MouseDown(
                 event @ MouseDownEvent {
@@ -3459,16 +3471,14 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                 lock.first_mouse = false;
             }
 
-            // Because we map a ctrl-left_down to a right_down -> right_up let's ignore
-            // the ctrl-left_up to avoid having a mismatch in button down/up events if the
-            // user is still holding ctrl when releasing the left mouse button
+            // The up follows its down, whatever ctrl does in between: a ctrl-left_down
+            // was a right_down, and a plain drag let go with ctrl held is still a left one.
             PlatformInput::MouseUp(
                 event @ MouseUpEvent {
                     button: MouseButton::Left,
-                    modifiers: Modifiers { control: true, .. },
                     ..
                 },
-            ) => {
+            ) if std::mem::take(&mut lock.ctrl_click) => {
                 *event = MouseUpEvent {
                     button: MouseButton::Right,
                     modifiers: Modifiers {

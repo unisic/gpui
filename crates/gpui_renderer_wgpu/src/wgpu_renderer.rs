@@ -7,6 +7,7 @@ use gpui::{
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
+use parking_lot::Mutex;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
@@ -122,7 +123,7 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
-struct WgpuPipelines {
+pub(crate) struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
@@ -134,6 +135,23 @@ struct WgpuPipelines {
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
+}
+
+/// The pipelines of a device, which its renderers share: building them takes 13 ms a window,
+/// and 190 ms where the driver keeps no shader cache. A window's surface has one of a few
+/// formats and one of two alpha modes, so a handful is all there ever is.
+pub(crate) struct SharedPipelines {
+    errors: Arc<DeviceErrorState>,
+    built: Mutex<Vec<(wgpu::TextureFormat, Arc<WgpuPipelines>)>>,
+}
+
+impl SharedPipelines {
+    pub(crate) fn new(errors: Arc<DeviceErrorState>) -> Arc<Self> {
+        Arc::new(Self {
+            errors,
+            built: Mutex::default(),
+        })
+    }
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -197,7 +215,8 @@ enum InstanceData {
 struct WgpuResources {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    pipelines: WgpuPipelines,
+    pipelines: Arc<WgpuPipelines>,
+    shared_pipelines: Arc<SharedPipelines>,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
@@ -774,6 +793,38 @@ impl WgpuRendererCore {
         )
     }
 
+    fn shared_pipelines(
+        shared: &SharedPipelines,
+        device: &wgpu::Device,
+        layouts: &WgpuBindGroupLayouts,
+        surface_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+        dual_source_blending: bool,
+        uses_texture_instance_data: bool,
+    ) -> Arc<WgpuPipelines> {
+        let premultiplied_alpha = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
+        let mut built = shared.built.lock();
+        if let Some((_, pipelines)) = built.iter().find(|(format, pipelines)| {
+            *format == surface_format && pipelines.premultiplied_alpha == premultiplied_alpha
+        }) {
+            return pipelines.clone();
+        }
+        let generation = shared.errors.current_generation();
+        let pipelines = Arc::new(Self::create_pipelines(
+            device,
+            layouts,
+            surface_format,
+            alpha_mode,
+            dual_source_blending,
+            uses_texture_instance_data,
+        ));
+        // A build that failed is this renderer's alone: the next one tries again.
+        if shared.errors.current_generation() == generation {
+            built.push((surface_format, pipelines.clone()));
+        }
+        pipelines
+    }
+
     fn create_pipelines(
         device: &wgpu::Device,
         layouts: &WgpuBindGroupLayouts,
@@ -1241,7 +1292,9 @@ impl WgpuRendererCore {
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
-        let pipelines = Self::create_pipelines(
+        let shared_pipelines = context.pipelines().clone();
+        let pipelines = Self::shared_pipelines(
+            &shared_pipelines,
             &device,
             &bind_group_layouts,
             target_format,
@@ -1333,6 +1386,7 @@ impl WgpuRendererCore {
                 device,
                 queue,
                 pipelines,
+                shared_pipelines,
                 bind_group_layouts,
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
@@ -1367,7 +1421,8 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
-        self.resources.pipelines = Self::create_pipelines(
+        self.resources.pipelines = Self::shared_pipelines(
+            &self.resources.shared_pipelines,
             &self.resources.device,
             &self.resources.bind_group_layouts,
             surface_format,
@@ -3000,6 +3055,55 @@ mod tests {
         }
 
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn renderers_of_a_device_share_their_pipelines() -> anyhow::Result<()> {
+        let mut first = WgpuHeadlessRenderer::new()?;
+        let second = WgpuHeadlessRenderer::new()?;
+        let shared = second.core.resources().pipelines.clone();
+        assert!(Arc::ptr_eq(&first.core.resources().pipelines, &shared));
+        // A see-through window blends differently, so it gets its own, and back.
+        let format = first.core.target_format;
+        for (alpha_mode, same) in [
+            (wgpu::CompositeAlphaMode::PreMultiplied, false),
+            (wgpu::CompositeAlphaMode::Opaque, true),
+        ] {
+            first.core.rebuild_pipelines(format, alpha_mode);
+            assert_eq!(
+                Arc::ptr_eq(&first.core.resources().pipelines, &shared),
+                same
+            );
+        }
+        assert_eq!(first.context.pipelines().built.lock().len(), 2);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipelines_that_failed_to_build_are_not_shared() -> anyhow::Result<()> {
+        // A device of its own: the other tests' renderers watch the shared one for errors.
+        let (context, _) = WgpuContext::create_headless()?;
+        let texture_data = context.uses_texture_instance_data();
+        let layouts = WgpuRendererCore::create_bind_group_layouts(&context.device, texture_data);
+        for (format, kept) in [
+            // Not a color format, so every pipeline drawing to it is refused.
+            (wgpu::TextureFormat::Depth32Float, 0),
+            (wgpu::TextureFormat::Bgra8Unorm, 1),
+        ] {
+            WgpuRendererCore::shared_pipelines(
+                context.pipelines(),
+                &context.device,
+                &layouts,
+                format,
+                wgpu::CompositeAlphaMode::Opaque,
+                context.supports_dual_source_blending(),
+                texture_data,
+            );
+            assert_eq!(context.pipelines().built.lock().len(), kept, "{format:?}");
+        }
         Ok(())
     }
 

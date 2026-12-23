@@ -30,6 +30,27 @@ use std::rc::Rc;
 
 use gpui::WindowingModes;
 
+/// An xdg-activation token from elsewhere, such as a notification server's
+/// `ActivationToken` signal, for the next window activation; the latest wins, used once.
+static NEXT_ACTIVATION_TOKEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Makes the next window activation on Wayland use `token` instead of requesting its own, so
+/// the compositor treats the raise as one the user asked for. Pass the token a notification
+/// server sends when the user clicks a notification. X11 ignores it.
+pub fn set_next_activation_token(token: String) {
+    *NEXT_ACTIVATION_TOKEN
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(token);
+}
+
+#[cfg(feature = "wayland")]
+pub(crate) fn take_next_activation_token() -> Option<String> {
+    NEXT_ACTIVATION_TOKEN
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+}
+
 /// Returns the default platform implementation for the current OS.
 ///
 /// A windowed platform connects to the display server the process environment names, or starts

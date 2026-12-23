@@ -127,10 +127,6 @@ impl AndroidCredentialStore {
 // ── platform state ────────────────────────────────────────────────────────────
 
 struct AndroidPlatformState {
-    // ── executors ─────────────────────────────────────────────────────────────
-    /// Shared between `background_executor` and `foreground_executor`.
-    dispatcher: Arc<AndroidDispatcher>,
-
     // ── rendering ─────────────────────────────────────────────────────────────
     /// Shared wgpu device + queue.  `None` until the first window is opened.
     gpu_context: GpuContext,
@@ -196,6 +192,10 @@ unsafe impl Send for AndroidPlatformState {}
 /// shell is wrapped in `Rc` (not `Arc`) by the caller, matching GPUI's
 /// expectation that the platform is single-threaded at the Rc level.
 pub struct AndroidPlatform {
+    /// Shared between `background_executor` and `foreground_executor`. It sits
+    /// outside `state` because the tasks it runs call back into the platform,
+    /// which locks `state`.
+    dispatcher: Arc<AndroidDispatcher>,
     state: Mutex<AndroidPlatformState>,
     /// Set to `true` when `quit()` is called; the main loop checks this.
     should_quit: AtomicBool,
@@ -401,8 +401,8 @@ impl AndroidPlatform {
         log::info!("AndroidPlatform::new — headless={headless}");
 
         Self {
+            dispatcher,
             state: Mutex::new(AndroidPlatformState {
-                dispatcher,
                 gpu_context: Rc::new(RefCell::new(None)),
                 windows: WindowList::default(),
                 displays,
@@ -426,12 +426,12 @@ impl AndroidPlatform {
 
     /// Returns the background-task executor (Rust thread-pool).
     pub fn background_executor(&self) -> Arc<AndroidDispatcher> {
-        self.state.lock().dispatcher.clone()
+        self.dispatcher.clone()
     }
 
     /// Returns the foreground-task executor (ALooper main-thread queue).
     pub fn foreground_executor(&self) -> Arc<AndroidDispatcher> {
-        self.state.lock().dispatcher.clone()
+        self.dispatcher.clone()
     }
 
     // ── text system ───────────────────────────────────────────────────────────
@@ -820,20 +820,20 @@ impl AndroidPlatform {
     /// Should be called from the native-activity main loop on every iteration
     /// to process delayed background tasks.
     pub fn tick(&self) {
-        self.state.lock().dispatcher.tick();
+        self.dispatcher.tick();
     }
 
     /// When the next delayed background task is due; the main loop sleeps
     /// no longer than that.
     pub fn next_delayed_due(&self) -> Option<std::time::Instant> {
-        self.state.lock().dispatcher.next_delayed_due()
+        self.dispatcher.next_delayed_due()
     }
 
     /// Drain all pending main-thread tasks synchronously.
     ///
     /// Useful in headless tests where there is no real ALooper.
     pub fn flush_main_thread_tasks(&self) {
-        self.state.lock().dispatcher.flush_main_thread_tasks();
+        self.dispatcher.flush_main_thread_tasks();
     }
 }
 
@@ -887,7 +887,7 @@ impl Platform for AndroidPlatform {
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
-        let dispatcher: Arc<dyn gpui::PlatformDispatcher> = self.state.lock().dispatcher.clone();
+        let dispatcher: Arc<dyn gpui::PlatformDispatcher> = self.dispatcher.clone();
         ForegroundExecutor::new(dispatcher)
     }
 

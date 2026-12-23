@@ -42,6 +42,10 @@ pub struct AndroidDisplay {
     /// The underlying native window, or `None` for headless displays.
     window: Option<NativeWindow>,
 
+    /// Width and height in device pixels of a headless display; a display
+    /// with a window reads its size from the window.
+    headless_size: (i32, i32),
+
     /// Display density expressed as a scale factor relative to 160 dpi
     /// (the Android "baseline" density).
     ///
@@ -80,6 +84,7 @@ impl AndroidDisplay {
 
         Self {
             window: Some(window.clone()),
+            headless_size: (0, 0),
             scale_factor,
             refresh_hz: None,
             id,
@@ -102,6 +107,7 @@ impl AndroidDisplay {
     pub fn headless(width: i32, height: i32) -> Self {
         Self {
             window: None,
+            headless_size: (width, height),
             scale_factor: 1.0,
             refresh_hz: None,
             id: ((width as u64) << 32) | (height as u64),
@@ -114,7 +120,7 @@ impl AndroidDisplay {
     pub fn physical_width(&self) -> DevicePixels {
         match &self.window {
             Some(nw) => DevicePixels(nw.width()),
-            None => DevicePixels(0),
+            None => DevicePixels(self.headless_size.0),
         }
     }
 
@@ -122,7 +128,7 @@ impl AndroidDisplay {
     pub fn physical_height(&self) -> DevicePixels {
         match &self.window {
             Some(nw) => DevicePixels(nw.height()),
-            None => DevicePixels(0),
+            None => DevicePixels(self.headless_size.1),
         }
     }
 

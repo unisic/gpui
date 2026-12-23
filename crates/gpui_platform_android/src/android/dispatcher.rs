@@ -381,6 +381,12 @@ impl AndroidDispatcher {
     }
 
     fn unregister_from_looper(&self) {
+        // A headless dispatcher never registered with a looper.
+        if self.looper.is_null() {
+            return;
+        }
+        // SAFETY: `looper` is the non-null looper `register_with_looper` added
+        // `read_fd` to, and loopers live as long as their thread.
         unsafe {
             ALooper_removeFd(self.looper, self.read_fd);
         }

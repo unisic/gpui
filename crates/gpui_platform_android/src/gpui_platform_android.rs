@@ -4,7 +4,7 @@
 //! `ANativeWindow`), to the JVM through JNI for what the NDK lacks (the input
 //! method, the clipboard, system bars), and to Vulkan through the shared wgpu
 //! renderer. It owns the application lifecycle, the window surface, touch and
-//! key input, the soft keyboard, and safe-area and keyboard insets.
+//! key input, the soft keyboard, haptic feedback, and safe-area and keyboard insets.
 //!
 //! The backend comes from gpui-mobile (<https://github.com/itsbalamurali/gpui-mobile>,
 //! revision 5fd54f4, used under Apache-2.0), changed to build on this

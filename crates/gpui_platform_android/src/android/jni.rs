@@ -1179,6 +1179,52 @@ pub fn set_system_chrome(style: &crate::SystemChromeStyle) {
     );
 }
 
+/// Plays `feedback` with `View.performHapticFeedback` on the activity's decor view.
+pub fn perform_haptic_feedback(feedback: crate::HapticFeedback) {
+    // android.view.HapticFeedbackConstants
+    let constant = match feedback {
+        crate::HapticFeedback::Light | crate::HapticFeedback::Medium => 1, // VIRTUAL_KEY
+        crate::HapticFeedback::Heavy => 0,                                 // LONG_PRESS
+        crate::HapticFeedback::Selection => 3,                             // KEYBOARD_TAP
+    };
+    let result = with_env(|env| {
+        let activity = activity(env)?;
+        let window = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getWindow"),
+                jni::jni_sig!("()Landroid/view/Window;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+            .e()?;
+        let decor = env
+            .call_method(
+                &window,
+                jni::jni_str!("getDecorView"),
+                jni::jni_sig!("()Landroid/view/View;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+            .e()?;
+        env.call_method(
+            &decor,
+            jni::jni_str!("performHapticFeedback"),
+            jni::jni_sig!("(I)Z"),
+            &[JValue::Int(constant)],
+        )
+        .e()?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        let _ = with_env(|env| {
+            env.exception_clear();
+            Ok(())
+        });
+        log::warn!("haptic feedback failed: {error}");
+    }
+}
+
 // ── software keyboard (IME) control ───────────────────────────────────────────
 
 /// Show the UI-thread EditText proxy supplied by GpuiInputActivity.

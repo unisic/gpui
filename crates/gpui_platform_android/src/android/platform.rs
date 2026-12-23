@@ -56,7 +56,6 @@ use super::{
     dispatcher::AndroidDispatcher,
     display::{AndroidDisplay, DisplayList},
     window::{AndroidWindow, WindowList},
-    AndroidBackend,
 };
 use gpui_renderer_wgpu::GpuContext;
 
@@ -168,11 +167,6 @@ struct AndroidPlatformState {
     /// thread only, outside the state lock.
     displays_changed_callback: Option<Box<dyn FnMut()>>,
 
-    /// Called once when `MainEvent::InitWindow` has successfully created the
-    /// native window.  This is where the user should set up their GPUI views.
-    /// The callback receives the `Arc<AndroidWindow>` that was just created.
-    on_init_window_callback: Option<Box<dyn FnOnce(Arc<AndroidWindow>) + Send>>,
-
     // ── miscellaneous ─────────────────────────────────────────────────────────
     /// `true` while the app is active (foreground).
     is_active: bool,
@@ -180,8 +174,6 @@ struct AndroidPlatformState {
     /// Whether the platform is running headless (no real surface).
     headless: bool,
 
-    /// Preferred GPU backend.
-    preferred_backend: AndroidBackend,
 }
 
 // SAFETY: `AndroidPlatformState` is only ever accessed while holding the
@@ -423,10 +415,8 @@ impl AndroidPlatform {
                 open_urls_callback: None,
                 keyboard_layout_callback: None,
                 displays_changed_callback: None,
-                on_init_window_callback: None,
                 is_active: false,
                 headless,
-                preferred_backend: AndroidBackend::Vulkan,
             }),
             should_quit: AtomicBool::new(false),
         }
@@ -452,31 +442,6 @@ impl AndroidPlatform {
     }
 
     // ── lifecycle ─────────────────────────────────────────────────────────────
-
-    /// Store the `on_finish_launching` callback and invoke it immediately.
-    ///
-    /// Register a callback to be invoked when `MainEvent::InitWindow` has
-    /// successfully created the native window.  The callback receives the
-    /// newly created `Arc<AndroidWindow>`.
-    ///
-    /// This is the primary mechanism for deferred window setup on Android:
-    /// instead of calling `cx.open_window(...)` directly (which is not
-    /// supported), the application registers its view setup here.
-    pub fn set_on_init_window<F>(&self, callback: F)
-    where
-        F: FnOnce(Arc<AndroidWindow>) + Send + 'static,
-    {
-        self.state.lock().on_init_window_callback = Some(Box::new(callback));
-    }
-
-    /// Take the `on_init_window` callback (if any).
-    ///
-    /// Called internally by `handle_main_event` after the window is created.
-    pub fn take_on_init_window_callback(
-        &self,
-    ) -> Option<Box<dyn FnOnce(Arc<AndroidWindow>) + Send>> {
-        self.state.lock().on_init_window_callback.take()
-    }
 
     /// Store the finish-launching callback and drive the event loop.
     ///
@@ -811,108 +776,6 @@ impl AndroidPlatform {
         .flatten()
     }
 
-    /// Register a thermal status listener via JNI using PowerManager.
-    ///
-    /// On Android 29+ (API Q), calls:
-    /// ```java
-    /// PowerManager pm = (PowerManager) activity.getSystemService(Context.POWER_SERVICE);
-    /// pm.addThermalStatusListener(executor, listener);
-    /// ```
-    ///
-    /// For simplicity, we poll the thermal status periodically from the main
-    /// loop tick rather than setting up a full JNI callback bridge.  The
-    /// callback is stored and invoked when the thermal state changes.
-    fn register_thermal_listener(&self, callback: Box<dyn FnMut()>) {
-        // Store the callback — it will be invoked from `check_thermal_state`
-        // which is called periodically from the tick/poll loop.
-        //
-        // The actual thermal state query happens in `query_thermal_status_via_jni`.
-        // We store the callback and the last-known state; on each tick we
-        // re-query and fire the callback if the state changed.
-        //
-        // Note: A fully async approach would use `PowerManager.addThermalStatusListener`
-        // with a JNI callback proxy.  The polling approach is simpler and avoids
-        // the complexity of bridging Java→Rust callbacks.
-        let send_callback: Box<dyn FnMut() + Send> =
-            unsafe { std::mem::transmute::<Box<dyn FnMut()>, Box<dyn FnMut() + Send>>(callback) };
-        // For now we store it but the periodic check is not yet wired into
-        // the main tick.  The infrastructure is in place for future wiring.
-        let _ = send_callback;
-        log::debug!("register_thermal_listener: callback stored (polling not yet wired into tick)");
-    }
-
-    /// Query the current thermal status via JNI.
-    ///
-    /// Calls `PowerManager.getCurrentThermalStatus()` (API 29+).
-    /// Returns the raw int status:
-    /// - 0 = THERMAL_STATUS_NONE
-    /// - 1 = THERMAL_STATUS_LIGHT
-    /// - 2 = THERMAL_STATUS_MODERATE
-    /// - 3 = THERMAL_STATUS_SEVERE
-    /// - 4 = THERMAL_STATUS_CRITICAL
-    /// - 5 = THERMAL_STATUS_EMERGENCY
-    /// - 6 = THERMAL_STATUS_SHUTDOWN
-    ///
-    /// Returns -1 on failure (JNI unavailable, API < 29, etc.).
-    #[allow(dead_code)]
-    fn query_thermal_status_via_jni(&self) -> i32 {
-        use crate::android::jni as jni_helpers;
-        use jni::objects::JValue;
-
-        jni_helpers::with_env(|env| {
-            let activity = jni_helpers::activity(env)?;
-
-            // activity.getSystemService("power")
-            let service_name = env.new_string("power").map_err(|e| e.to_string())?;
-            let pm = match env
-                .call_method(
-                    &activity,
-                    jni::jni_str!("getSystemService"),
-                    jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-                    &[JValue::Object(&service_name)],
-                )
-                .and_then(|v| v.l())
-            {
-                Ok(o) if !o.is_null() => o,
-                _ => {
-                    env.exception_clear();
-                    return Err("getSystemService(power) failed or returned null".to_string());
-                }
-            };
-
-            // pm.getCurrentThermalStatus() — API 29+
-            let status = match env
-                .call_method(
-                    &pm,
-                    jni::jni_str!("getCurrentThermalStatus"),
-                    jni::jni_sig!("()I"),
-                    &[],
-                )
-                .and_then(|v| v.i())
-            {
-                Ok(s) => s,
-                Err(_) => {
-                    env.exception_clear();
-                    return Err("getCurrentThermalStatus() failed".to_string());
-                }
-            };
-
-            log::trace!("query_thermal_status_via_jni: status={}", status);
-            Ok(status)
-        })
-        .unwrap_or(-1)
-    }
-
-    /// Preferred wgpu backend.
-    pub fn preferred_backend(&self) -> AndroidBackend {
-        self.state.lock().preferred_backend
-    }
-
-    /// Override the preferred wgpu backend.
-    pub fn set_preferred_backend(&self, backend: AndroidBackend) {
-        self.state.lock().preferred_backend = backend;
-    }
-
     // ── callback registration ─────────────────────────────────────────────────
 
     /// Register a callback invoked when the app is about to quit.
@@ -1223,16 +1086,8 @@ impl Platform for AndroidPlatform {
         ThermalState::Nominal
     }
 
-    fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>) {
-        // Subscribe to Android thermal callbacks via PowerManager.
-        //
-        // On Android 29+ (Q), PowerManager provides `addThermalStatusListener`
-        // which delivers callbacks when the thermal state changes.  We spawn a
-        // background thread that registers the listener via JNI and relays the
-        // callback to the main thread via the dispatcher.
-        //
-        // For devices below API 29 this is a silent no-op.
-        self.register_thermal_listener(callback);
+    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {
+        // `thermal_state` is always `Nominal`, so there is no change to report.
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
@@ -1641,20 +1496,6 @@ mod tests {
         let p = headless();
         assert_eq!(p.displays().len(), 1);
         assert!(p.primary_display().is_some());
-    }
-
-    // ── preferred backend ─────────────────────────────────────────────────────
-
-    #[test]
-    fn default_backend_is_vulkan() {
-        assert_eq!(headless().preferred_backend(), AndroidBackend::Vulkan);
-    }
-
-    #[test]
-    fn backend_override() {
-        let p = headless();
-        p.set_preferred_backend(AndroidBackend::Gles);
-        assert_eq!(p.preferred_backend(), AndroidBackend::Gles);
     }
 
     // ── text system ───────────────────────────────────────────────────────────

@@ -156,7 +156,6 @@ pub(crate) mod frame_source;
 pub mod jni;
 pub mod keyboard;
 pub mod platform;
-pub mod platform_view;
 mod text_input;
 pub mod window;
 
@@ -183,28 +182,6 @@ pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
         return platform.into_rc();
     }
     Rc::new(AndroidPlatform::new(true))
-}
-
-// ── helper: Android-specific surface kind ─────────────────────────────────────
-
-/// Which GPU back-end to use for the wgpu surface.
-///
-/// On Android the Vulkan back-end is strongly preferred; GL-ES is the
-/// fallback for devices that don't expose Vulkan 1.1.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
-pub enum AndroidBackend {
-    #[default]
-    Vulkan,
-    Gles,
-}
-
-impl std::fmt::Display for AndroidBackend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Vulkan => write!(f, "Vulkan"),
-            Self::Gles => write!(f, "OpenGL ES"),
-        }
-    }
 }
 
 // ── helper: key / input event types ──────────────────────────────────────────

@@ -24,8 +24,6 @@ pub(crate) mod fling_guard;
 pub(crate) mod frame_pacer;
 #[cfg(target_os = "android")]
 pub(crate) mod packages;
-#[cfg(target_os = "android")]
-pub mod platform_view;
 
 #[cfg(target_os = "android")]
 pub use android::{AndroidPlatform, current_platform};

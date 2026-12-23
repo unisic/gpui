@@ -62,9 +62,6 @@ pub(super) fn drain(
         }
         // No RefCell borrow spans a GPUI update (which may replace the handler).
         let Some(mut handler) = slot.borrow_mut().take() else {
-            forward_legacy_text(event.kind, &event.text, event.start, |text| {
-                crate::dispatch_text_input(text);
-            });
             continue;
         };
         match event.kind {
@@ -120,21 +117,6 @@ pub(super) fn finish_composition(slot: &Rc<RefCell<Option<PlatformInputHandler>>
     super::jni::reset_keyboard_composition();
 }
 
-/// Keep the original TextInput callback contract for clients without a platform
-/// input handler. Its backspace sentinel deletes one character per callback;
-/// exact UTF-16 ranges and forward deletion require PlatformInputHandler.
-fn forward_legacy_text(kind: i32, text: &str, before: usize, mut dispatch: impl FnMut(&str)) {
-    match kind {
-        1 => dispatch(text),
-        2 | 3 => {
-            for _ in 0..before {
-                dispatch("\x08");
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Android offers deletion in either UTF-16 units or Unicode code points.
 /// Round UTF-16 endpoints outwards so a surrogate pair is never split.
 fn deletion_range(
@@ -167,16 +149,7 @@ fn deletion_range(
 
 #[cfg(test)]
 mod tests {
-    use super::{deletion_range, forward_legacy_text};
-    #[test]
-    fn legacy_inputs_receive_commits_and_backspace_sentinels() {
-        let mut received = Vec::new();
-        for (kind, text, before) in [(0, "ni", 0), (1, "你", 0), (2, "", 1), (3, "", 2)] {
-            forward_legacy_text(kind, text, before, |text| received.push(text.to_owned()));
-        }
-        assert_eq!(received, vec!["你", "\x08", "\x08", "\x08"]);
-    }
-
+    use super::deletion_range;
     #[test]
     fn deletion_preserves_surrogate_pairs() {
         assert_eq!(deletion_range("你😀好", 3..3, 1, 0, false), 1..3);

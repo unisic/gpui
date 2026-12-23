@@ -1,7 +1,6 @@
 //! The public helpers for what GPUI's platform traits do not cover: the system
 //! bars, the soft keyboard's kind, and text typed while no GPUI input is focused.
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::android;
@@ -71,29 +70,4 @@ pub(crate) static TEXT_INPUT_DIRTY: AtomicBool = AtomicBool::new(false);
 pub(crate) fn mark_text_input_dirty() {
     TEXT_INPUT_DIRTY.store(true, Ordering::Release);
     android::frame_source::wake();
-}
-
-type TextInputCallback = Box<dyn FnMut(&str)>;
-
-thread_local! {
-    static TEXT_INPUT_CALLBACK: RefCell<Option<TextInputCallback>> = const { RefCell::new(None) };
-}
-
-/// Registers the callback that receives soft keyboard text when no GPUI
-/// input handler is focused. `None` clears it.
-pub fn set_text_input_callback(callback: Option<TextInputCallback>) {
-    TEXT_INPUT_CALLBACK.with(|slot| *slot.borrow_mut() = callback);
-}
-
-/// Hands `text` to the registered callback. Returns whether one took it.
-pub(crate) fn dispatch_text_input(text: &str) -> bool {
-    TEXT_INPUT_CALLBACK.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(callback) = slot.as_mut() else {
-            return false;
-        };
-        callback(text);
-        mark_text_input_dirty();
-        true
-    })
 }

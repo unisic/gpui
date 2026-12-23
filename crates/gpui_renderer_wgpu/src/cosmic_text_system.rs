@@ -597,7 +597,26 @@ impl CosmicTextSystemState {
         self.font_ids_by_family_cache.clear();
         let db = self.font_system.db_mut();
         for bytes in fonts {
-            db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
+            let added = db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
+            // fontdb picks the first face it finds among faces that match alike, which is the
+            // system's: a face added here replaces the earlier ones it would tie with.
+            let added = &added;
+            let shadowed: Vec<_> = added
+                .iter()
+                .filter_map(|&id| db.face(id))
+                .flat_map(|new| {
+                    db.faces().filter(move |old| {
+                        old.id != new.id
+                            && !added.contains(&old.id)
+                            && old.families.first() == new.families.first()
+                            && (old.style, old.weight, old.stretch) == (new.style, new.weight, new.stretch)
+                    })
+                })
+                .map(|face| face.id)
+                .collect();
+            for id in shadowed {
+                db.remove_face(id);
+            }
         }
         Ok(())
     }
@@ -2453,5 +2472,25 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn an_added_face_replaces_the_earlier_face_it_ties_with() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        system.add_fonts(vec![Cow::Owned(LILEX.to_vec())])?;
+        let state = system.0.read();
+        let faces: Vec<_> = state
+            .font_system
+            .db()
+            .faces()
+            .filter(|face| face.families.iter().any(|(family, _)| family == "Lilex"))
+            .collect();
+        assert_eq!(faces.len(), 1);
+        assert!(matches!(&faces[0].source, cosmic_text::fontdb::Source::Binary(data) if (**data).as_ref().as_ptr() != LILEX.as_ptr()));
+        drop(state);
+        assert!(system.font_id(&gpui::font("Lilex")).is_ok());
+        assert!(system.font_id(&gpui::font("IBM Plex Sans")).is_ok());
+        Ok(())
     }
 }

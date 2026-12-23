@@ -748,7 +748,7 @@ impl Render for InputExample {
     }
 }
 
-fn run_example() {
+pub(crate) fn run_example() {
     application().run(|cx: &mut App| {
         if !example_support::load_fonts(cx) {
             return;

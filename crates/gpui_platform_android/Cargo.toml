@@ -41,5 +41,14 @@ uuid = { workspace = true, features = ["v5"] }
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 
+[target.'cfg(target_os = "android")'.dev-dependencies]
+gpui_platform.workspace = true
+unicode-segmentation.workspace = true
+
+[[example]]
+name = "android_input"
+path = "examples/android_input.rs"
+crate-type = ["cdylib"]
+
 [package.metadata.docs.rs]
 targets = ["aarch64-linux-android"]

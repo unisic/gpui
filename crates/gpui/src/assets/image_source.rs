@@ -156,7 +156,6 @@ impl ImageSource {
 
     /// Check whether this image source is present in the asset system (loading
     /// or loaded), without fetching it.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn is_asset_cached(&self, cx: &App) -> bool {
         match self {
             ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
@@ -223,7 +222,6 @@ impl Image {
 
     /// Check whether this image is present in GPUI's asset cache (loading or
     /// loaded), without fetching it.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn is_asset_cached(self: &Arc<Self>, cx: &App) -> bool {
         ImageSource::Image(self.clone()).is_asset_cached(cx)
     }

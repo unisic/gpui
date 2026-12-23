@@ -10,7 +10,9 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use gpui::{
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ExternalPaths, Image, ImageFormat,
+};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -95,6 +97,34 @@ impl<T: ReceiveData> DataOffer<T> {
                 None
             }
         }
+    }
+
+    /// Files a file manager copied, as paths, followed by the text it offers for them, which
+    /// text fields paste.
+    fn read_paths(&self, connection: &Connection) -> Option<ClipboardItem> {
+        if !self.has_mime_type(FILE_LIST_MIME_TYPE) {
+            return None;
+        }
+        let list = String::from_utf8(self.read_bytes(connection, FILE_LIST_MIME_TYPE)?).ok()?;
+        let paths: smallvec::SmallVec<_> = list
+            .lines()
+            .filter_map(|line| {
+                http_client::Url::parse(line.trim())
+                    .ok()?
+                    .to_file_path()
+                    .ok()
+            })
+            .collect();
+        if paths.is_empty() {
+            return None;
+        }
+        let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
+        entries.extend(
+            self.read_text(connection)
+                .into_iter()
+                .flat_map(|text| text.entries),
+        );
+        Some(ClipboardItem { entries })
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
@@ -240,7 +270,8 @@ impl Clipboard {
         }
 
         let item = offer
-            .read_text(&self.connection)
+            .read_paths(&self.connection)
+            .or_else(|| offer.read_text(&self.connection))
             .or_else(|| offer.read_image(&self.connection, preferences))?;
 
         self.cached_read = Some(item.clone());
@@ -261,7 +292,8 @@ impl Clipboard {
         }
 
         let item = offer
-            .read_text(&self.connection)
+            .read_paths(&self.connection)
+            .or_else(|| offer.read_text(&self.connection))
             .or_else(|| offer.read_image(&self.connection, preferences))?;
 
         self.cached_primary_read = Some(item.clone());

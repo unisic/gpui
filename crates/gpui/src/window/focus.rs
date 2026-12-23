@@ -1,8 +1,9 @@
 use crate::{
     Action, App, Entity, FocusHandle, FocusId, Subscription, WeakFocusHandle, Window,
-    window::AnyObserver,
+    subscription::SingleSubscriberSet, window::AnyObserver,
 };
 use smallvec::SmallVec;
+use std::mem;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FocusGeneration(u64);
@@ -17,6 +18,13 @@ impl FocusGeneration {
 
 pub(super) type AnyWindowFocusListener =
     Box<dyn FnMut(&WindowFocusEvent, &mut Window, &mut App) -> bool + 'static>;
+
+/// A closed window's focus, activation and appearance listeners, waiting for the next window.
+pub(crate) struct KeptWindowListeners {
+    pub(super) focus: SingleSubscriberSet<AnyWindowFocusListener>,
+    pub(super) activation: SingleSubscriberSet<AnyObserver>,
+    pub(super) appearance: SingleSubscriberSet<AnyObserver>,
+}
 
 pub(crate) struct WindowFocusEvent {
     previous_focus_path: SmallVec<[FocusId; 8]>,
@@ -326,5 +334,87 @@ impl Window {
                 .retain(|listener| listener(&event, self, cx));
         }
         focus_before_listeners
+    }
+
+    /// Hands this window's focus, activation and appearance listeners to the next window opened,
+    /// for views that outlive this window and are shown again in the next one. Whatever had focus
+    /// is told it lost it first, so a text field stops its caret. Call it before the window goes;
+    /// the listeners of views that went with it drop out on their next call.
+    pub fn hand_listeners_on(&mut self, cx: &mut App) {
+        let previous_focus_path = self.rendered_frame.focus_path();
+        if !previous_focus_path.is_empty() {
+            let event = WindowFocusEvent {
+                previous_focus_path,
+                current_focus_path: SmallVec::new(),
+            };
+            self.focus_listeners
+                .clone()
+                .retain(|listener| listener(&event, self, cx));
+        }
+        cx.kept_window_listeners = Some(KeptWindowListeners {
+            focus: mem::replace(&mut self.focus_listeners, SingleSubscriberSet::new()),
+            activation: mem::replace(&mut self.activation_observers, SingleSubscriberSet::new()),
+            appearance: mem::replace(&mut self.appearance_observers, SingleSubscriberSet::new()),
+        });
+    }
+
+    /// The listener sets a new window starts with: those a closed window handed on, else empty.
+    pub(super) fn take_kept_listeners(cx: &mut App) -> KeptWindowListeners {
+        cx.kept_window_listeners
+            .take()
+            .unwrap_or_else(|| KeptWindowListeners {
+                focus: SingleSubscriberSet::new(),
+                activation: SingleSubscriberSet::new(),
+                appearance: SingleSubscriberSet::new(),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AnyWindowHandle, AppContext as _, Context, Empty, IntoElement, Render, TestAppContext,
+        VisualTestContext, Window,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct Watcher;
+
+    impl Render for Watcher {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Empty
+        }
+    }
+
+    #[gpui::test]
+    fn a_view_keeps_its_activation_observer_in_the_next_window(cx: &mut TestAppContext) {
+        let seen = Rc::new(Cell::new(0));
+        let view = cx.new(|_| Watcher);
+        let open =
+            |cx: &mut TestAppContext| -> AnyWindowHandle { cx.add_window(|_, _| Watcher).into() };
+        let first = open(cx);
+        cx.update_window(first, |_, window, cx| {
+            let seen = seen.clone();
+            view.update(cx, |_, cx| {
+                cx.observe_window_activation(window, move |_, _, _| seen.set(seen.get() + 1))
+                    .detach()
+            });
+            window.hand_listeners_on(cx);
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let second = open(cx);
+        cx.run_until_parked();
+        let before = seen.get();
+        VisualTestContext::from_window(second, cx).deactivate_window();
+        cx.update_window(second, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            seen.get() > before,
+            "the second window reached the observer"
+        );
     }
 }

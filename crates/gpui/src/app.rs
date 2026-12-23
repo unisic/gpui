@@ -947,6 +947,8 @@ pub struct App {
     entities: EntityMap,
     new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
+    /// Listeners a closed window handed to the next one, by [`Window::hand_listeners_on`].
+    pub(crate) kept_window_listeners: Option<crate::window::KeptWindowListeners>,
     window_handles: FxHashMap<WindowId, AnyWindowHandle>,
     focus_handles: FocusRegistry,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
@@ -1105,6 +1107,7 @@ impl App {
                 entities,
                 new_entity_observers: SubscriberSet::new(),
                 windows: SlotMap::with_key(),
+                kept_window_listeners: None,
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
                 focus_handles: FocusRegistry::default(),

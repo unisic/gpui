@@ -93,6 +93,7 @@ mod tab_stop;
 pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
 pub(crate) use focus::FocusGeneration;
+pub(crate) use focus::KeptWindowListeners;
 pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
     CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
@@ -2486,6 +2487,7 @@ impl Window {
         #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
         platform_window.map_window().unwrap();
 
+        let kept = Window::take_kept_listeners(cx);
         Ok(Window {
             handle,
             invalidator,
@@ -2528,7 +2530,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
-            focus_listeners: SingleSubscriberSet::new(),
+            focus_listeners: kept.focus,
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
@@ -2540,7 +2542,7 @@ impl Window {
             scale_factor,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
-            appearance_observers: SingleSubscriberSet::new(),
+            appearance_observers: kept.appearance,
             button_layout_observers: SingleSubscriberSet::new(),
             active,
             visibility,
@@ -2562,7 +2564,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
-            activation_observers: SingleSubscriberSet::new(),
+            activation_observers: kept.activation,
             focus: None,
             focus_enabled: true,
             focus_generation: FocusGeneration::INITIAL,

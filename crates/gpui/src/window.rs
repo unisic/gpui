@@ -41,7 +41,9 @@ use crate::{
 #[cfg(target_os = "macos")]
 use crate::{SystemWindowTab, SystemWindowTabController};
 
-use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
+use crate::gestures::{
+    GestureTuning, PinchTracker, RecognizedTouchGesture, TouchGestureRecognizer,
+};
 use crate::interactive::TouchEvent;
 use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
@@ -1342,6 +1344,7 @@ pub struct Window {
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    pinch_tracker: PinchTracker,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
@@ -2549,6 +2552,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
+            pinch_tracker: PinchTracker::default(),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -6887,6 +6891,11 @@ impl Window {
         let mut event = event.clone();
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
+        }
+        if let Some(pinch) = self.pinch_tracker.handle_event(&event) {
+            self.mouse_position = pinch.position;
+            cx.propagate();
+            self.dispatch_mouse_event(&pinch, cx);
         }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started

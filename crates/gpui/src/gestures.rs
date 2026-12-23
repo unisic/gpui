@@ -14,9 +14,9 @@ use gpui_scheduler::Instant;
 use smallvec::SmallVec;
 
 use crate::{
-    Axis, IsZero, LongPressEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    Point, ScrollDelta, ScrollEvent, ScrollSource, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
-    point, px,
+    Axis, IsZero, LongPressEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PinchEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchDragEvent, TouchEvent, TouchId,
+    TouchPhase, point, px,
 };
 
 const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
@@ -594,8 +594,8 @@ const VELOCITY_MAX_SAMPLES: usize = 20;
 /// [`ClickEvent::Touch`](crate::ClickEvent), which keeps every existing
 /// mouse-driven behavior (click listeners, caret placement, double-tap
 /// selection) working before elements grow a direct tap-delivery path.
-/// Pinch recognition is not implemented yet, and additional touches are ignored
-/// while one is being recognized.
+/// Additional touches are ignored while one is being recognized; two-finger
+/// pinches are followed separately by [`PinchTracker`].
 pub(crate) struct TouchGestureRecognizer {
     tuning: GestureTuning,
     state: TouchGestureState,
@@ -1293,6 +1293,66 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
         - sum_v * (sum_t1 * sum_t4 - sum_t3 * sum_t2)
         + sum_t2 * (sum_t1 * sum_vt2 - sum_vt * sum_t2);
     Some(linear_determinant / determinant)
+}
+
+/// Follows two fingers on the screen as a pinch, alongside [`TouchGestureRecognizer`], which
+/// ignores a second contact. It produces the same [`PinchEvent`]s a trackpad pinch does.
+#[derive(Default)]
+pub(crate) struct PinchTracker {
+    /// At most two contacts; a third finger is ignored.
+    touches: SmallVec<[(TouchId, Point<Pixels>); 2]>,
+    /// The distance between the fingers at the last event, while a pinch is going.
+    span: Option<f32>,
+}
+
+impl PinchTracker {
+    fn span_now(&self) -> f32 {
+        let (a, b) = (self.touches[0].1, self.touches[1].1);
+        f32::from(a.x - b.x).hypot(f32::from(a.y - b.y)).max(1.)
+    }
+
+    fn event(&self, delta: f32, phase: TouchPhase) -> PinchEvent {
+        let position = match self.touches[..] {
+            [(_, a), (_, b)] => point((a.x + b.x) / 2., (a.y + b.y) / 2.),
+            _ => self.touches.first().map(|t| t.1).unwrap_or_default(),
+        };
+        PinchEvent {
+            position,
+            delta,
+            modifiers: Modifiers::default(),
+            phase,
+        }
+    }
+
+    pub(crate) fn handle_event(&mut self, touch: &TouchEvent) -> Option<PinchEvent> {
+        match touch.phase {
+            TouchPhase::Started => {
+                if self.touches.len() < 2 && !self.touches.iter().any(|t| t.0 == touch.id) {
+                    self.touches.push((touch.id, touch.position));
+                }
+                if self.touches.len() == 2 && self.span.is_none() {
+                    self.span = Some(self.span_now());
+                    return Some(self.event(0., TouchPhase::Started));
+                }
+                None
+            }
+            TouchPhase::Moved => {
+                self.touches.iter_mut().find(|t| t.0 == touch.id)?.1 = touch.position;
+                let last = self.span?;
+                let now = self.span_now();
+                self.span = Some(now);
+                Some(self.event(now / last - 1., TouchPhase::Moved))
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let ended = self.span.is_some().then(|| self.event(0., touch.phase));
+                self.touches.retain(|t| t.0 != touch.id);
+                if ended.is_some() {
+                    self.span = None;
+                }
+                ended
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2771,5 +2831,52 @@ mod tests {
             force: None,
             timestamp: None,
         }
+    }
+
+    #[test]
+    fn two_fingers_pinch_and_one_does_not() {
+        fn touch(id: u64, x: f32, phase: TouchPhase) -> TouchEvent {
+            TouchEvent {
+                id: TouchId(id),
+                phase,
+                position: point(px(x), px(0.)),
+                ..Default::default()
+            }
+        }
+        let mut tracker = PinchTracker::default();
+        assert!(
+            tracker
+                .handle_event(&touch(1, 0., TouchPhase::Started))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .handle_event(&touch(1, 5., TouchPhase::Moved))
+                .is_none()
+        );
+        let start = tracker
+            .handle_event(&touch(2, 100., TouchPhase::Started))
+            .unwrap();
+        assert_eq!(start.phase, TouchPhase::Started);
+        let spread = tracker
+            .handle_event(&touch(2, 195., TouchPhase::Moved))
+            .unwrap();
+        assert!((spread.delta - 1.).abs() < 1e-4, "95 px to 190 px doubles");
+        assert!((f32::from(spread.position.x) - 100.).abs() < 1e-3);
+        assert!(
+            tracker
+                .handle_event(&touch(3, 9., TouchPhase::Started))
+                .is_none(),
+            "a third finger"
+        );
+        let end = tracker
+            .handle_event(&touch(2, 195., TouchPhase::Ended))
+            .unwrap();
+        assert_eq!(end.phase, TouchPhase::Ended);
+        assert!(
+            tracker
+                .handle_event(&touch(1, 9., TouchPhase::Moved))
+                .is_none()
+        );
     }
 }

@@ -678,7 +678,7 @@ impl TextSystem {
     }
 
     /// Get the rasterized size and location of a specific, rendered glyph.
-    pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+    pub fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         if let Some(bounds) = self.raster_bounds.read().get(params) {
             return Ok(*bounds);
         }
@@ -697,7 +697,9 @@ impl TextSystem {
         }
     }
 
-    pub(crate) fn rasterize_glyph_with_bounds(
+    /// Rasterizes a glyph into `raster_bounds`, as given by [`Self::raster_bounds`], returning
+    /// its size and its pixels.
+    pub fn rasterize_glyph_with_bounds(
         &self,
         params: &RenderGlyphParams,
         raster_bounds: Bounds<DevicePixels>,

@@ -3176,10 +3176,12 @@ impl Interactivity {
                         ScrollDelta::Pixels(_) | ScrollDelta::Lines(_) => delta,
                     };
 
+                    // A touch pan is already locked to an axis, so it never moves the other one.
+                    let redirect =
+                        !restrict_scroll_to_axis && event.source != crate::ScrollSource::Touch;
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
+                        Overflow::Scroll if redirect && overflow.y != Overflow::Scroll =>
                         {
                             redirected_delta.y
                         }
@@ -3190,8 +3192,7 @@ impl Interactivity {
                     };
                     let mut delta_y = match overflow.y {
                         Overflow::Scroll if !delta.y.is_zero() => delta.y,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
+                        Overflow::Scroll if redirect && overflow.x != Overflow::Scroll =>
                         {
                             redirected_delta.x
                         }
@@ -6392,6 +6393,26 @@ mod tests {
             let after = scroll_content(cx, delta, TouchPhase::Moved);
             assert_eq!(after - before, expected.map(px), "input: {delta:?}");
         }
+    }
+
+    #[gpui::test]
+    fn sideways_touch_pan_leaves_a_vertical_scroller(cx: &mut TestAppContext) {
+        let tall: fn() -> Stateful<Div> =
+            || div().id("tall").w(px(30.)).h(px(300.)).overflow_y_scroll();
+        let (_, ref mut cx) = cx.add_window_view(|_, _| ScrollViewport { build: tall });
+        let before = cx.debug_bounds("content").unwrap().origin;
+        for source in [crate::ScrollSource::Touch, crate::ScrollSource::Pointer] {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(15.), px(25.)),
+                delta: ScrollDelta::Pixels(point(px(-40.), px(0.))),
+                touch_phase: TouchPhase::Moved,
+                source,
+                ..Default::default()
+            });
+            cx.run_frame();
+        }
+        let moved = cx.debug_bounds("content").unwrap().origin - before;
+        assert_eq!(moved, point(px(0.), px(-40.)), "only the pointer scroll moves it");
     }
 
     #[gpui::test]

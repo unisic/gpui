@@ -56,8 +56,8 @@ impl Pasteboard {
         // outlive the autorelease pool in which it was created.
         Self {
             inner,
-            text_hash_type: NSString::from_str("zed-text-hash"),
-            metadata_type: NSString::from_str("zed-metadata"),
+            text_hash_type: NSString::from_str("dev.gpui.text-hash"),
+            metadata_type: NSString::from_str("dev.gpui.metadata"),
         }
     }
 
@@ -298,6 +298,7 @@ fn pasteboard_type_for_image(format: &ImageFormat) -> Retained<NSString> {
 mod tests {
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSPasteboardTypePNG;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -306,9 +307,12 @@ mod tests {
 
     impl TestPasteboard {
         fn unique() -> Self {
-            // SAFETY: This class method takes no arguments and returns an autoreleased pasteboard.
+            // `pasteboardWithUniqueName` derives the name from `mach_absolute_time` alone, so
+            // tests running in parallel processes can end up sharing a pasteboard.
+            let name = NSString::from_str(&format!("dev.gpui.test.{}", Uuid::new_v4()));
+            // SAFETY: This class method takes a string and returns an autoreleased pasteboard.
             let board: Option<Retained<NSPasteboard>> =
-                unsafe { msg_send![class!(NSPasteboard), pasteboardWithUniqueName] };
+                unsafe { msg_send![class!(NSPasteboard), pasteboardWithName: &*name] };
             Self(Pasteboard::new(
                 board.expect("private pasteboard unavailable"),
             ))
@@ -423,8 +427,11 @@ mod tests {
     fn test_custom_types_survive_creation_autorelease_pool() {
         let pasteboard = autoreleasepool(|_| TestPasteboard::unique());
 
-        assert_eq!(pasteboard.0.text_hash_type.to_string(), "zed-text-hash");
-        assert_eq!(pasteboard.0.metadata_type.to_string(), "zed-metadata");
+        assert_eq!(
+            pasteboard.0.text_hash_type.to_string(),
+            "dev.gpui.text-hash"
+        );
+        assert_eq!(pasteboard.0.metadata_type.to_string(), "dev.gpui.metadata");
 
         let item = ClipboardItem {
             entries: vec![ClipboardEntry::String(

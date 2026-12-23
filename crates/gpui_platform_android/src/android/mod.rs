@@ -218,7 +218,10 @@ pub struct TouchPoint {
 /// age, so events drained late keep the time they were sampled at.
 pub(crate) fn instant_from_monotonic_ns(event_time_ns: i64) -> std::time::Instant {
     let now = std::time::Instant::now();
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid, writable `timespec` and `CLOCK_MONOTONIC` is
     // always available on Android.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {

@@ -6,8 +6,8 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AsyncApp, ClipboardItem, FocusHandle, Image, ImageFormat, MouseButton, Pixels, Point,
-    ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
+    AsyncApp, ClipboardItem, ClipboardKind, FocusHandle, Image, ImageFormat, MouseButton, Pixels,
+    Point, ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
     WindowingModes, div, point, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -73,6 +73,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
     }
     if compositor == "X11" {
         check_selection(cx);
+        #[cfg(feature = "x11")]
+        check_input_region(handle, cx);
         check_pointer(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
     }
@@ -80,6 +82,45 @@ async fn exercise_display(cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     compose::check(cx).await;
+}
+
+#[cfg(feature = "x11")]
+fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    use x11rb::protocol::shape;
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let id = x11_window(handle, cx).parse().unwrap();
+    let input = || {
+        shape::get_rectangles(&connection, id, shape::SK::INPUT)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .rectangles
+            .into_iter()
+            .map(|r| (r.x, r.y, r.width, r.height))
+            .collect::<Vec<_>>()
+    };
+    let original = input();
+    handle
+        .update(cx, |_, window, _| {
+            let rect = gpui::Bounds::new(point(px(12.), px(8.)), gpui::size(px(80.), px(40.)));
+            window.set_input_region(Some(&[rect]));
+            let device = rect.to_device_pixels(window.scale_factor());
+            assert_eq!(
+                input(),
+                [(
+                    device.origin.x.0 as i16,
+                    device.origin.y.0 as i16,
+                    device.size.width.0 as u16,
+                    device.size.height.0 as u16,
+                )]
+            );
+            window.set_input_region(Some(&[]));
+            assert!(input().is_empty());
+            window.set_input_region(None);
+            assert_eq!(input(), original);
+        })
+        .unwrap();
 }
 
 const TEXT: &str = "GPUI\n世界 🦀";
@@ -137,7 +178,7 @@ impl Render for Probe {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 // Wayland needs a selection serial from a real input event.
                 if let Some(item) = this.copy.take() {
-                    cx.write_to_clipboard(item);
+                    cx.write_clipboard(ClipboardKind::Standard, item);
                 }
                 let _ = this
                     .events
@@ -154,7 +195,7 @@ impl Render for Probe {
                 let at = device_point(event.position, window.scale_factor());
                 let _ = this.events.unbounded_send(match event.delta {
                     ScrollDelta::Lines(lines) => Event::Scroll(at, event.source, lines),
-                    ScrollDelta::Pixels(_) => Event::PreciseScroll,
+                    ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => Event::PreciseScroll,
                 });
             }))
     }
@@ -437,22 +478,27 @@ fn check_selection(cx: &AsyncApp) {
             ClipboardItem::new_string(String::new()),
             ClipboardItem::new_string("replacement".into()),
         ] {
-            cx.write_to_clipboard(item.clone());
-            assert_eq!(cx.read_from_clipboard(), Some(item));
+            cx.write_clipboard(ClipboardKind::Standard, item.clone());
+            assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(item));
         }
 
         let image = Image::from_bytes(ImageFormat::PNG, PNG.to_vec());
-        cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
-        cx.write_to_clipboard(ClipboardItem::new_image(&image));
-        let result = cx.read_from_clipboard().expect("missing clipboard image");
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("before".into()),
+        );
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_image(&image));
+        let result = cx
+            .read_clipboard(ClipboardKind::Standard)
+            .expect("missing clipboard image");
         let [gpui::ClipboardEntry::Image(actual)] = result.entries() else {
             panic!("expected only an image");
         };
         assert_eq!(actual.format, image.format);
         assert!(actual.bytes().starts_with(image.bytes()));
         let after = ClipboardItem::new_string("after".into());
-        cx.write_to_clipboard(after.clone());
-        assert_eq!(cx.read_from_clipboard(), Some(after));
+        cx.write_clipboard(ClipboardKind::Standard, after.clone());
+        assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(after));
 
         let paths = ["/one file.txt", "/資料/two.txt"];
         let item = ClipboardItem {
@@ -463,7 +509,7 @@ fn check_selection(cx: &AsyncApp) {
                 paths.join("\n").into(),
             ],
         };
-        cx.write_to_clipboard(item.clone());
-        assert_eq!(cx.read_from_clipboard(), Some(item));
+        cx.write_clipboard(ClipboardKind::Standard, item.clone());
+        assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(item));
     });
 }

@@ -1,3 +1,4 @@
+use super::frame_records::FrameRecords;
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageId, ParsedSvg, PlatformAtlas,
     RenderImage, RenderImageParams, ScaledPixels, Size, Window, size,
@@ -62,9 +63,9 @@ fn halve_bgra(bytes: &[u8], frame: Size<DevicePixels>, level: u8) -> Vec<u8> {
                     sums[3] += alpha;
                 }
                 let out = &mut half[(y * half_width + x) * 4..][..4];
-                if sums[3] > 0 {
-                    for channel in 0..3 {
-                        out[channel] = ((sums[channel] + sums[3] / 2) / sums[3]) as u8;
+                for channel in 0..3 {
+                    if let Some(mean) = (sums[channel] + sums[3] / 2).checked_div(sums[3]) {
+                        out[channel] = mean as u8;
                     }
                 }
                 out[3] = ((sums[3] + 2) / 4) as u8;
@@ -202,7 +203,7 @@ impl WindowImageAtlasCache {
         data: &RenderImage,
         sprite_atlas: &dyn PlatformAtlas,
         rendered_painted: &[ImageTileKey],
-        next_painted: &[ImageTileKey],
+        records: &FrameRecords,
     ) {
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
@@ -211,7 +212,7 @@ impl WindowImageAtlasCache {
                 level: 0,
             };
             let key = ImageTileKey::Frame(params);
-            if rendered_painted.contains(&key) || next_painted.contains(&key) {
+            if rendered_painted.contains(&key) || records.contains_painted_image(key) {
                 if let Some(tile) = self.resident_tiles.get_mut(&key) {
                     tile.drop_requested = true;
                 }
@@ -229,7 +230,7 @@ impl WindowImageAtlasCache {
             if other {
                 return true;
             }
-            if rendered_painted.contains(key) || next_painted.contains(key) {
+            if rendered_painted.contains(key) || records.contains_painted_image(*key) {
                 tile.drop_requested = true;
                 return true;
             }
@@ -331,7 +332,7 @@ impl WindowImageAtlasCache {
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
         rendered_painted: &[ImageTileKey],
-        next_painted: &[ImageTileKey],
+        records: &FrameRecords,
     ) {
         if !self
             .live_images
@@ -345,7 +346,10 @@ impl WindowImageAtlasCache {
             let image_dropped = live_images
                 .get(&key.image_id())
                 .is_some_and(|weak| weak.strong_count() == 0);
-            if !image_dropped || rendered_painted.contains(key) || next_painted.contains(key) {
+            if !image_dropped
+                || rendered_painted.contains(key)
+                || records.contains_painted_image(*key)
+            {
                 return true;
             }
             sprite_atlas.remove(&AtlasKey::from(tile.params));
@@ -381,8 +385,7 @@ impl Window {
                 // halved, down to the first size that still covers the box, so the GPU never
                 // shrinks it by more than 2x.
                 let level = if image.minify
-                    && frame_size.width.0 as i64 * frame_size.height.0 as i64
-                        <= MAX_MINIFIED_PIXELS
+                    && frame_size.width.0 as i64 * frame_size.height.0 as i64 <= MAX_MINIFIED_PIXELS
                 {
                     reduction_level(frame_size, target)
                 } else {
@@ -417,7 +420,7 @@ impl Window {
         if tile.bounds.is_empty() {
             return Ok(None);
         }
-        self.next_frame.painted_images.push(key);
+        self.rendered_frame.records.push_painted_image(key);
         self.image_atlas_cache
             .record_tile(image, key, params, self.sprite_atlas.as_ref(), tile);
         Ok(Some(tile))
@@ -459,7 +462,7 @@ impl Window {
             &data,
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
-            &self.next_frame.painted_images,
+            &self.rendered_frame.records,
         );
 
         Ok(())
@@ -469,7 +472,7 @@ impl Window {
         self.image_atlas_cache.reap_dropped_images(
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
-            &self.next_frame.painted_images,
+            &self.rendered_frame.records,
         );
     }
 
@@ -529,7 +532,7 @@ mod tests {
     #[gpui::test]
     fn image_crop_skips_empty_source_tile(cx: &mut TestAppContext) {
         let image = make_test_render_image(1, 4, 4);
-        let (_, cx) = cx.add_window_view(|window, _| {
+        let (_, mut cx) = cx.add_window_view(|window, _| {
             let params = crate::RenderImageParams {
                 image_id: image.id,
                 frame_index: 0,
@@ -565,7 +568,7 @@ mod tests {
         let animation_id = animation.id;
         let active_frame = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|window, _| {
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.set_max_inactive_image_atlas_bytes(2048);
             AtlasTestView {
                 image: Some(animation.clone()),
@@ -598,7 +601,7 @@ mod tests {
         let animation_id = animation.id;
         let active_frame = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|window, _| {
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.set_max_inactive_image_atlas_bytes(4096);
             AtlasTestView {
                 image: Some(animation.clone()),
@@ -625,7 +628,7 @@ mod tests {
         let image_c = make_test_render_image(1, 16, 16);
         let frame_index = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|window, _| {
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.set_max_inactive_image_atlas_bytes(1024);
             AtlasTestView {
                 image: Some(image_a.clone()),
@@ -657,7 +660,7 @@ mod tests {
 
     #[gpui::test]
     fn test_fully_clipped_images_skip_atlas_and_paint_recording(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
+        let (_, mut cx) = cx.add_window_view(|_, _| {
             PaintTestView(Rc::new(|window| {
                 let mask = ContentMask {
                     bounds: Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))),
@@ -667,25 +670,34 @@ mod tests {
                         let image = make_test_render_image(1, 8, 8);
                         let image_id = image.id;
                         let bounds = Bounds::new(point(px(left), px(0.)), size(px(8.), px(8.)));
-                        let painted_images = window.next_frame.painted_images.len();
-                        let sprites = window.next_frame.scene.polychrome_sprites.len();
+                        let mut painted_buf = Vec::new();
+                        window
+                            .rendered_frame
+                            .records
+                            .collect_painted_images(&mut painted_buf);
+                        let painted_images = painted_buf.len();
+                        let sprites = window.rendered_frame.scene.polychrome_sprites.len();
 
                         window
                             .paint_image(bounds, bounds, Corners::default(), image, 0, false)
                             .unwrap();
 
+                        window
+                            .rendered_frame
+                            .records
+                            .collect_painted_images(&mut painted_buf);
                         assert_eq!(
                             window.has_image_frame_atlas_entry(image_id, 0),
                             visible,
                             "atlas entry at x={left}"
                         );
                         assert_eq!(
-                            window.next_frame.painted_images.len() - painted_images,
+                            painted_buf.len() - painted_images,
                             usize::from(visible),
                             "paint record at x={left}"
                         );
                         assert_eq!(
-                            window.next_frame.scene.polychrome_sprites.len() - sprites,
+                            window.rendered_frame.scene.polychrome_sprites.len() - sprites,
                             usize::from(visible),
                             "sprite at x={left}"
                         );
@@ -703,7 +715,7 @@ mod tests {
         let image_id = image.id;
         let frame_index = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+        let (view, ref mut cx) = cx.add_window_view(|_, _| AtlasTestView {
             image: Some(image.clone()),
             frame_index: frame_index.clone(),
             cached_child: None,
@@ -727,7 +739,7 @@ mod tests {
     #[gpui::test]
     fn test_drop_image_survives_repaint_until_inactive(cx: &mut TestAppContext) {
         let image = make_test_render_image(1, 8, 8);
-        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+        let (view, ref mut cx) = cx.add_window_view(|_, _| AtlasTestView {
             image: Some(image.clone()),
             frame_index: Default::default(),
             cached_child: None,
@@ -762,7 +774,7 @@ mod tests {
         let frame_index = Rc::new(Cell::new(0usize));
         let child_render_count = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|_, cx| {
+        let (view, ref mut cx) = cx.add_window_view(|_, cx| {
             let cached_child = cx.new(|_| CachedImageChild {
                 image: Some(image.clone()),
                 render_count: child_render_count.clone(),
@@ -801,7 +813,7 @@ mod tests {
         let image_id = image.id;
         let frame_index = Rc::new(Cell::new(0usize));
 
-        let (_view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+        let (_view, mut cx) = cx.add_window_view(|_, _| AtlasTestView {
             image: Some(image.clone()),
             frame_index: frame_index.clone(),
             cached_child: None,
@@ -893,7 +905,7 @@ mod tests {
     #[gpui::test]
     fn exact_svg_crop_stays_inside_the_fractional_image_edge(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.25);
         let full = Bounds::new(Point::default(), size(px(10.8), px(8.)));
         let view = window.update(|window, cx| {
@@ -903,7 +915,7 @@ mod tests {
                 full,
             })
         });
-        window.run_until_parked();
+        window.run_frame();
         window.update(|window, cx| {
             let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
             assert_eq!(tile.bounds.size, size(DevicePixels(13), DevicePixels(10)));
@@ -934,7 +946,7 @@ mod tests {
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect x="65" width="35" height="100"/></svg>"#,
             1.,
         ).unwrap();
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let full = Bounds::new(point(px(-1.), px(-9999.)), size(px(2.), px(10000.)));
         let atlas = Rc::new(ImageUploadAtlas::default());
@@ -946,7 +958,7 @@ mod tests {
                 full,
             })
         });
-        window.run_until_parked();
+        window.run_frame();
         window.update(|window, cx| {
             let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
             assert_eq!(tile.bounds.size, size(DevicePixels(1), DevicePixels(8192)));
@@ -968,7 +980,7 @@ mod tests {
             ((5120, 5120), (6144, 6144), (4096, 4096)),
             ((1, 10000), (1, 12000), (1, 8192)),
         ] {
-            let window = cx.add_empty_window();
+            let mut window = cx.add_empty_window();
             window.simulate_scale_factor_change(1.);
             let full = Bounds::new(Point::default(), size(px(w as f32), px(h as f32)));
             let view = window.update(|window, cx| {
@@ -978,7 +990,7 @@ mod tests {
                     full,
                 })
             });
-            window.run_until_parked();
+            window.run_frame();
             window.update(|window, cx| {
                 let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
                 assert_eq!(
@@ -1003,7 +1015,7 @@ mod tests {
     #[gpui::test]
     fn svg_image_respects_atlas_limit(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let atlas = Rc::new(ImageUploadAtlas {
             limit: Some(DevicePixels(32)),
@@ -1075,7 +1087,7 @@ mod tests {
                 ).size_full()
             }
         }
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let atlas = Rc::new(ImageUploadAtlas {
             limit: Some(DevicePixels(64)),
@@ -1182,7 +1194,7 @@ mod tests {
         }
 
         let image = test_svg_image(cx);
-        let (root, cx) = cx.add_window_view(|_, _| MaskedImage(image.clone(), true));
+        let (root, ref mut cx) = cx.add_window_view(|_, _| MaskedImage(image.clone(), true));
         cx.update(|window, _| {
             window.set_max_inactive_image_atlas_bytes(0);
             assert!(!window.has_image_atlas_entry(&image));
@@ -1192,7 +1204,7 @@ mod tests {
                 root.1 = clipped;
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_frame();
             cx.update(|window, _| {
                 assert_eq!(window.has_image_atlas_entry(&image), !clipped);
                 assert_eq!(window.rendered_frame.painted_images.is_empty(), clipped);
@@ -1209,7 +1221,7 @@ mod tests {
             level: 0,
         };
         let atlas = Rc::new(FixedTextureBytesAtlas::new(0));
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.update(|window, cx| {
             window.sprite_atlas = atlas.clone();
             window.replace_root(cx, |_, _| AtlasTestView {

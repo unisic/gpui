@@ -28,13 +28,13 @@ use std::{
     collections::VecDeque,
     os::unix::io::RawFd,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use gpui::{PlatformDispatcher, Priority, RunnableVariant};
+use gpui::{PlatformDispatcher, Priority, RunnableVariant, ThreadPriority};
 use parking_lot::Mutex;
 
 // ── NDK / libc symbols we need ────────────────────────────────────────────────
@@ -565,15 +565,16 @@ impl PlatformDispatcher for AndroidDispatcher {
         self.wake_looper();
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        // Spawn a dedicated thread for realtime (audio) tasks, matching the
-        // behaviour of the Linux dispatcher.
-        std::thread::Builder::new()
-            .name("gpui-realtime".to_string())
-            .spawn(move || {
-                f();
-            })
-            .expect("failed to spawn realtime thread");
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        _priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        // ponytail: priority ignored; an app cannot take SCHED_FIFO on Android.
+        // Map High to setpriority(THREAD_PRIORITY_URGENT_AUDIO) when audio needs it.
+        std::thread::Builder::new().name(name).spawn(body)?;
+        Ok(())
     }
 }
 
@@ -583,8 +584,8 @@ impl PlatformDispatcher for AndroidDispatcher {
 mod tests {
     use super::*;
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
 
     /// Verify that the thread-pool executes background tasks.

@@ -9,7 +9,7 @@ use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity,
     GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
     LayoutId, ListSizingBehavior, Overflow, Pixels, Point, ScrollHandle, Size, StyleRefinement,
-    Styled, Window, geometry::PrecisePixels, point, size,
+    Styled, Window, element::ElementBox, geometry::PrecisePixels, point, size,
 };
 use smallvec::SmallVec;
 use std::{cell::RefCell, cmp, ops::Range, rc::Rc};
@@ -28,9 +28,9 @@ pub fn uniform_list<R>(
 where
     R: IntoElement,
 {
-    let id = id.into();
-    let mut base_style = StyleRefinement::default();
-    base_style.overflow.y = Some(Overflow::Scroll);
+    let mut interactivity = Interactivity::boxed();
+    interactivity.element_id = Some(id.into());
+    interactivity.base_style.overflow.y = Some(Overflow::Scroll);
 
     let render_range = move |range: Range<usize>, window: &mut Window, cx: &mut App| {
         f(range, window, cx)
@@ -44,11 +44,7 @@ where
         item_to_measure_index: 0,
         render_items: Box::new(render_range),
         decorations: Vec::new(),
-        interactivity: Interactivity {
-            element_id: Some(id),
-            base_style: Box::new(base_style),
-            ..Interactivity::new()
-        },
+        interactivity,
         scroll_handle: None,
         sizing_behavior: ListSizingBehavior::default(),
         horizontal_sizing_behavior: ListHorizontalSizingBehavior::default(),
@@ -63,7 +59,7 @@ pub struct UniformList {
         dyn for<'a> Fn(Range<usize>, &'a mut Window, &'a mut App) -> SmallVec<[AnyElement; 64]>,
     >,
     decorations: Vec<Box<dyn UniformListDecoration>>,
-    interactivity: Interactivity,
+    interactivity: ElementBox<Interactivity>,
     scroll_handle: Option<UniformListScrollHandle>,
     sizing_behavior: ListSizingBehavior,
     horizontal_sizing_behavior: ListHorizontalSizingBehavior,
@@ -337,9 +333,7 @@ impl Element for UniformList {
             .interactivity
             .compute_style(global_id, None, window, cx);
         let border = style.border_widths.to_pixels(window.rem_size());
-        let padding = style
-            .padding
-            .to_pixels(bounds.size.into(), window.rem_size());
+        let padding = window.element_padding();
 
         let padded_bounds = Bounds::from_corners(
             bounds.origin + point(border.left + padding.left, border.top + padding.top),
@@ -766,7 +760,7 @@ mod test {
 
     #[gpui::test]
     fn uniform_row_bounds_include_padding_and_origin(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let base = handle.0.borrow().base_handle.clone();
         base.set_offset(point(px(0.), px(-46.)));
@@ -793,7 +787,7 @@ mod test {
 
     #[gpui::test]
     fn base_handle_scrolls_to_unrendered_rows(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for flipped in [false, true] {
             let handle = UniformListScrollHandle::new();
             let base = handle.0.borrow().base_handle.clone();
@@ -814,7 +808,7 @@ mod test {
 
     #[gpui::test]
     fn bottom_offset_reserves_rows_below_the_target(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let draw =
             |cx: &mut VisualTestContext| draw_list(cx, &handle, 100, px(100.), px(20.), false);
@@ -854,7 +848,7 @@ mod test {
     fn scrolling_matches_viewport(cx: &mut TestAppContext) {
         use ScrollStrategy::{Bottom, Center, Nearest, Top};
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for flipped in [false, true] {
             for row in [px(20.), px(12.5)] {
                 let handle = UniformListScrollHandle::new();
@@ -896,7 +890,7 @@ mod test {
 
     #[gpui::test]
     fn scroll_to_bottom_in_flipped_list(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let draw =
             |cx: &mut VisualTestContext| draw_list(cx, &handle, 100, px(100.), px(20.), true);
@@ -909,7 +903,7 @@ mod test {
 
     #[gpui::test]
     fn scroll_position_clamps_when_list_or_viewport_changes(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         handle.scroll_to_bottom();
         for (count, height, first, end) in [
@@ -999,7 +993,7 @@ mod test {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, ref mut cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
             TestView {
@@ -1016,6 +1010,7 @@ mod test {
         // First 9 times selecting next item does not scroll
         for ix in 1..10 {
             cx.dispatch_action(SelectNext);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, 0..10);
@@ -1025,6 +1020,7 @@ mod test {
         // Now each time the list scrolls down by 1
         for ix in 10..47 {
             cx.dispatch_action(SelectNext);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, ix - 9..ix + 1);
@@ -1033,6 +1029,7 @@ mod test {
 
         // After the last item we move back to the start
         cx.dispatch_action(SelectNext);
+        cx.run_frame();
         view.read_with(cx, |view, _| {
             assert_eq!(view.index, 0);
             assert_eq!(view.visible_range, 0..10);
@@ -1040,6 +1037,7 @@ mod test {
 
         // Return to the last element
         cx.dispatch_action(SelectPrev);
+        cx.run_frame();
         view.read_with(cx, |view, _| {
             assert_eq!(view.index, 46);
             assert_eq!(view.visible_range, 37..47);
@@ -1048,6 +1046,7 @@ mod test {
         // First 9 times selecting previous does not scroll
         for ix in (37..46).rev() {
             cx.dispatch_action(SelectPrev);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, 37..47);
@@ -1057,6 +1056,7 @@ mod test {
         // Now each time the list scrolls up by 1
         for ix in (0..37).rev() {
             cx.dispatch_action(SelectPrev);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, ix..ix + 10);
@@ -1075,7 +1075,7 @@ mod test {
 
     #[gpui::test]
     fn small_wheel_deltas_move_distant_rows(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(4.));
         let handle = UniformListScrollHandle::new();
         let base = handle.0.borrow().base_handle.clone();
@@ -1105,7 +1105,7 @@ mod test {
 
     #[gpui::test]
     fn distant_scroll_targets_preserve_row_boundaries(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let base = handle.0.borrow().base_handle.clone();
         let draw = |cx: &mut VisualTestContext| {
@@ -1131,7 +1131,7 @@ mod test {
 
     #[gpui::test]
     fn test_item_positions_far_down_long_list(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
 
         // Past 2^27px, f32 can only represent multiples of 16px. This offset is 16px into item

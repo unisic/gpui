@@ -1,12 +1,11 @@
 use std::rc::Rc;
 
-use anyhow::Context as _;
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::SystemServices::*,
+        System::{Ole::RevokeDragDrop, SystemServices::*},
         UI::{
             Controls::*,
             HiDpi::*,
@@ -25,9 +24,10 @@ use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
 use crate::messages::WM_GPUI_GPU_DEVICE_LOST;
 use crate::messages::{
     WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
-    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
+    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
 };
-use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
+use crate::system_settings::WheelScrollAmount;
+use crate::util::{HiLoWord, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
     is_window_presentable, start_file_drag,
@@ -35,6 +35,26 @@ use crate::window::{
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+
+pub(super) fn wheel_scroll_delta(
+    shift: bool,
+    wheel_notches: f32,
+    wheel_scroll_amount: WheelScrollAmount,
+) -> ScrollDelta {
+    let along_axis = |distance| {
+        if shift {
+            point(distance, 0.0)
+        } else {
+            point(0.0, distance)
+        }
+    };
+    match wheel_scroll_amount {
+        WheelScrollAmount::Page => ScrollDelta::Pages(along_axis(wheel_notches)),
+        WheelScrollAmount::Units(units) => {
+            ScrollDelta::Lines(along_axis(wheel_notches * units as f32))
+        }
+    }
+}
 
 fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     let ch = wparam.0;
@@ -146,6 +166,7 @@ impl WindowsWindowInner {
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
             WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_SHOW_WINDOW_MENU
+            | WM_GPUI_START_WINDOW_DRAG
             | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
@@ -281,14 +302,16 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
-        // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
+        // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
+        // Windows destroys owned windows without going through WindowsWindow::drop.
+        unsafe { RevokeDragDrop(self.hwnd) }.log_err();
         let callback = { self.state.callbacks.close.take() };
-        // Re-enable parent window if this was a modal dialog
-        if let Some(parent_hwnd) = self.parent_hwnd {
+        if let Some(owner) = self.modal_owner {
+            // SAFETY: The dialog is being destroyed before its native owner.
             unsafe {
-                let _ = EnableWindow(parent_hwnd, true);
-                let _ = SetForegroundWindow(parent_hwnd);
+                let _ = EnableWindow(owner, true);
+                let _ = SetForegroundWindow(owner);
             }
         }
 
@@ -657,9 +680,8 @@ impl WindowsWindowInner {
                 .wheel_scroll_lines
                 .get(),
         };
-
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
+        let wheel_notches = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(modifiers.shift, wheel_notches, wheel_scroll_amount);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -667,16 +689,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -703,8 +716,8 @@ impl WindowsWindowInner {
             .wheel_scroll_chars
             .get();
 
-        let wheel_distance =
-            (-wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_chars as f32;
+        let wheel_notches = -wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(true, wheel_notches, wheel_scroll_chars);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -712,10 +725,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let event = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(Point {
-                x: wheel_distance,
-                y: 0.0,
-            }),
+            delta,
             modifiers: current_modifiers(),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -920,8 +930,13 @@ impl WindowsWindowInner {
         self.resources
             .executor
             .spawn(async move {
+                if !this.is_registered() {
+                    return;
+                }
                 this.state.a11y.update_window_focus(activated);
-                if let Some(mut func) = this.state.callbacks.active_status_change.take() {
+                if this.is_registered()
+                    && let Some(mut func) = this.state.callbacks.active_status_change.take()
+                {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
                 }
@@ -1333,7 +1348,10 @@ impl WindowsWindowInner {
         };
         // SAFETY: The receiving HWND is live and position is writable.
         unsafe { ScreenToClient(handle, &mut position).ok().log_err() };
-        if button == MouseButton::Right && self.hide_title_bar.get() && wparam.0 == HTCAPTION as usize {
+        if button == MouseButton::Right
+            && self.hide_title_bar.get()
+            && wparam.0 == HTCAPTION as usize
+        {
             let position = logical_point(
                 position.x as f32,
                 position.y as f32,
@@ -1387,13 +1405,13 @@ impl WindowsWindowInner {
 
             self.system_settings().update(wparam.0);
         } else {
-            self.handle_system_theme_changed(handle, lparam)?;
+            self.handle_system_theme_changed(lparam)?;
         };
 
         Some(0)
     }
 
-    fn handle_system_theme_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+    fn handle_system_theme_changed(&self, lparam: LPARAM) -> Option<isize> {
         // lParam is a pointer to a string that indicates the area containing the system parameter
         // that was changed.
         let parameter = PCWSTR::from_raw(lparam.0 as _);
@@ -1402,22 +1420,7 @@ impl WindowsWindowInner {
         {
             log::info!("System settings changed: {}", parameter_string);
             if parameter_string.as_str() == "ImmersiveColorSet" {
-                let new_appearance = system_appearance()
-                    .context("unable to get system appearance when handling ImmersiveColorSet")
-                    .log_err()?;
-
-                if new_appearance != self.state.appearance.get() {
-                    self.state.appearance.set(new_appearance);
-                    configure_dwm_dark_mode(
-                        handle,
-                        new_appearance,
-                        self.resources.windows_build_number,
-                    );
-                    if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
-                        callback();
-                        self.state.callbacks.appearance_changed.set(Some(callback));
-                    }
-                }
+                self.apply_appearance(self.resources.platform.upgrade()?.window_appearance());
             }
         }
         Some(0)
@@ -1499,11 +1502,35 @@ impl WindowsWindowInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
+            WM_GPUI_START_WINDOW_DRAG => {
+                self.start_window_drag(handle, lparam.0 as u32);
+                Some(0)
+            }
             WM_GPUI_SHOW_WINDOW_MENU => {
                 self.show_system_menu(handle, lparam);
                 Some(0)
             }
             _ => unreachable!(),
+        }
+    }
+
+    fn start_window_drag(&self, handle: HWND, hit: u32) {
+        if self.state.is_fullscreen() || !is_window_presentable(handle) {
+            return;
+        }
+        // SAFETY: The HWND belongs to the receiving UI thread. Give the
+        // native frame the press without redispatching it through GPUI.
+        unsafe {
+            if GetKeyState(VK_LBUTTON.0.into()) >= 0 {
+                return;
+            }
+            let position = LPARAM(GetMessagePos() as isize);
+            if GetCapture() == handle {
+                ReleaseCapture().log_err();
+            }
+            if !self.destroyed.get() {
+                DefWindowProcW(handle, WM_NCLBUTTONDOWN, WPARAM(hit as usize), position);
+            }
         }
     }
 
@@ -1618,15 +1645,20 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. A presentable window is
-            // re-invalidated on each vsync (see `begin_vsync_thread`), so the
+            // loop until the in-progress draw unwinds. The vsync worker
+            // invalidates the window again for the requested frame, so the
             // deferred frame still gets drawn, at most one vsync late. A window
-            // that stops being presentable is not drawn again until it is
-            // shown, at which point the next vsync invalidates it.
+            // that stops being presentable keeps the request until it is shown.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            self.request_vsync_frame();
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        // Validate before the frame. If the vsync worker invalidates the window
+        // during the frame, for a frame requested meanwhile, that invalidation
+        // must survive to deliver another WM_PAINT.
+        // SAFETY: `handle` is this live window, which is handling a message.
+        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         self.state.direct_manipulation.update();
 
@@ -1638,6 +1670,11 @@ impl WindowsWindowInner {
                 }
                 self.state.callbacks.input.set(Some(func));
             }
+        }
+        // Direct Manipulation advances a touchpad gesture only when `update`
+        // runs, so keep requesting frames while a gesture or its inertia runs.
+        if self.state.direct_manipulation.needs_updates() {
+            self.request_vsync_frame();
         }
 
         let force_render = force_render || self.state.force_render_pending.take();
@@ -1651,6 +1688,7 @@ impl WindowsWindowInner {
             |(at, source)| (Some(at), source),
         );
         request_frame(RequestFrameOptions {
+            bypass_inactive_throttling: false,
             require_presentation: false,
             force_render,
             signal_at,
@@ -1659,7 +1697,6 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         Some(0)
     }

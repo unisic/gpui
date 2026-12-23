@@ -1,7 +1,6 @@
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
-    ops::Range,
     ptr::NonNull,
     rc::Rc,
     time::Instant,
@@ -33,14 +32,16 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
-use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use crate::linux::{
+    Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
+};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -119,8 +120,8 @@ pub(super) struct WaylandWindowState {
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
     pub(super) surface: wl_surface::WlSurface,
+    title: String,
     app_id: Option<String>,
-    title: Option<String>,
     min_size: Option<Size<Pixels>>,
     shown: Shown,
     appearance: WindowAppearance,
@@ -661,10 +662,6 @@ impl WaylandWindowState {
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
-        let title = options
-            .titlebar
-            .and_then(|titlebar| titlebar.title)
-            .map(|title| title.to_string());
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
@@ -674,13 +671,18 @@ impl WaylandWindowState {
                 .set_max_size(max_texture_size, max_texture_size);
         }
 
+        let title = surface_state
+            .toplevel()
+            .and(options.titlebar)
+            .and_then(|titlebar| titlebar.title)
+            .unwrap_or_default();
         Ok(Self {
             surface_state,
             parent,
             children: FxHashMap::default(),
             surface,
+            title: title.to_string(),
             app_id: options.app_id,
-            title,
             min_size: options.window_min_size,
             shown: Shown::Yes,
             kde_blur: None,
@@ -802,12 +804,6 @@ enum FrameLoop {
 }
 
 pub(crate) struct WaylandWindow(pub(super) WaylandWindowStatePtr);
-pub(crate) enum ImeInput {
-    InsertText(String),
-    SetMarkedText(String, Option<Range<usize>>),
-    UnmarkText,
-    DeleteText,
-}
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
@@ -997,6 +993,7 @@ impl WaylandWindowStatePtr {
             return;
         };
         request_frame_callback(RequestFrameOptions {
+            bypass_inactive_throttling: false,
             force_render,
             require_presentation,
             signal_at,
@@ -1498,22 +1495,7 @@ impl WaylandWindowStatePtr {
         let mut state = self.state.borrow_mut();
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            match ime {
-                ImeInput::InsertText(text) => {
-                    input_handler.replace_text_in_range(None, &text);
-                }
-                ImeInput::SetMarkedText(text, new_selected_range) => {
-                    input_handler.replace_and_mark_text_in_range(None, &text, new_selected_range);
-                }
-                ImeInput::UnmarkText => {
-                    input_handler.unmark_text();
-                }
-                ImeInput::DeleteText => {
-                    if let Some(marked) = input_handler.marked_text_range() {
-                        input_handler.replace_text_in_range(Some(marked), "");
-                    }
-                }
-            }
+            ime.dispatch(&mut input_handler);
             self.state.borrow_mut().input_handler = Some(input_handler);
         }
     }
@@ -1749,6 +1731,12 @@ impl rwh::HasDisplayHandle for WaylandWindow {
 }
 
 impl PlatformWindow for WaylandWindow {
+    gpui::if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.borrow().bounds
     }
@@ -1957,12 +1945,16 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().hovered
     }
 
+    fn get_title(&self) -> String {
+        self.borrow().title.clone()
+    }
+
     fn set_title(&mut self, title: &str) {
         let mut state = self.borrow_mut();
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_title(title.to_string());
+            title.clone_into(&mut state.title);
         }
-        state.title = Some(title.to_owned());
     }
 
     fn set_app_id(&mut self, app_id: &str) {
@@ -2036,8 +2028,8 @@ impl PlatformWindow for WaylandWindow {
             // the configure this commit asks for starts the frame loop as the first did.
             // ponytail: a configure sent before the unmap and read after this passes for
             // that one; sync with the compositor here if a hide is ever undone at once.
-            if let Some(title) = state.title.clone() {
-                toplevel.set_title(title);
+            if !state.title.is_empty() {
+                toplevel.set_title(state.title.clone());
             }
             if let Some(app_id) = state.app_id.clone() {
                 toplevel.set_app_id(app_id);
@@ -2127,9 +2119,6 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().close = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-    }
-
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
@@ -2189,6 +2178,19 @@ impl PlatformWindow for WaylandWindow {
 
     fn schedule_frame(&self) {
         self.0.schedule_frame();
+    }
+
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
+        use anyhow::Context as _;
+
+        let mut state = self.borrow_mut();
+        let background = state.background_appearance;
+        state
+            .renderer
+            .as_mut()
+            .context("the window's renderer was dropped")?
+            .render_to_image(scene, background)
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {

@@ -38,7 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{px, Pixels, Point, TouchEvent, TouchId, TouchPhase};
+use gpui::{Pixels, Point, TouchEvent, TouchId, TouchPhase, px};
 
 /// Longer than any fling the recognizer runs: iOS physics coasts ~3.4 s from
 /// its 8000 px/s cap to a stop; Android's spline is shorter.
@@ -315,8 +315,8 @@ mod tests {
     #[gpui::test]
     fn a_contact_that_lands_on_a_fling_is_still_offered_as_a_drag(cx: &mut gpui::TestAppContext) {
         use gpui::{
-            canvas, div, Context, IntoElement, ParentElement, Render, Styled, TouchDragEvent,
-            Window,
+            Context, IntoElement, ParentElement, Render, Styled, TouchDragEvent, Window, canvas,
+            div,
         };
         use std::{cell::Cell, rc::Rc};
 
@@ -356,7 +356,7 @@ mod tests {
 
         for guarded in [false, true] {
             let claimed = Rc::new(Cell::new(0));
-            let (_, cx) = cx.add_window_view({
+            let (_, mut cx) = cx.add_window_view({
                 let claimed = claimed.clone();
                 move |_, _| DragClaimer { claimed }
             });
@@ -380,19 +380,19 @@ mod tests {
 
             // A fast upward swipe, released with velocity: the recognizer is
             // now coasting.
-            relay(touch(1, TouchPhase::Started, 50., 400.), cx);
+            relay(touch(1, TouchPhase::Started, 50., 400.), &mut cx);
             for step in 1..=6 {
                 relay(
                     touch(1, TouchPhase::Moved, 50., 400. - 40. * step as f32),
-                    cx,
+                    &mut cx,
                 );
             }
-            relay(touch(1, TouchPhase::Ended, 50., 160.), cx);
+            relay(touch(1, TouchPhase::Ended, 50., 160.), &mut cx);
             assert_eq!(claimed.get(), 0, "a swipe is a pan, not a drag");
 
             // A contact that lands while it coasts.
-            relay(touch(2, TouchPhase::Started, 95., 20.), cx);
-            relay(touch(2, TouchPhase::Ended, 95., 20.), cx);
+            relay(touch(2, TouchPhase::Started, 95., 20.), &mut cx);
+            relay(touch(2, TouchPhase::Ended, 95., 20.), &mut cx);
             assert_eq!(
                 claimed.get(),
                 usize::from(guarded),

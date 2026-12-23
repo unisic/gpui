@@ -3334,7 +3334,7 @@ fn render_node_body(
             element.overflow_scroll().track_scroll(handle)
         })
         .when(control && node.id % 5 == 1, |element| {
-            // Only the deterministic test dispatcher can advance the tooltip
+            // Only the deterministic test scheduler can advance the tooltip
             // deadline at a fixed step. Don't race a real timer in Criterion.
             #[cfg(test)]
             let element = element.tooltip(|_, cx| cx.new(|_| ControlPreview).into());
@@ -3555,6 +3555,7 @@ fn random_opacity(rng: &mut StdRng) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     mod lifecycle;
 
     use super::*;
@@ -3568,12 +3569,6 @@ mod tests {
     const ELEMENT_COUNT: usize = 64;
     const MUTATION_COUNT: usize = 32;
     const WINDOW_SIZE: Size<Pixels> = size(px(1200.0), px(900.0));
-
-    fn explicit_frames(cx: &mut TestAppContext) {
-        // Keep the deterministic dispatcher and test platform, but don't let
-        // flush_effects draw an intermediate frame before we can inspect it.
-        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
-    }
 
     #[derive(Debug, PartialEq)]
     struct SceneSnapshot {
@@ -3638,9 +3633,9 @@ mod tests {
                 element_ids: window
                     .rendered_frame
                     .element_states
-                    .keys()
-                    .filter_map(|(global_id, _)| {
-                        let ElementId::NamedInteger(name, element_id) = global_id.last()? else {
+                    .values()
+                    .filter_map(|slot| {
+                        let ElementId::NamedInteger(name, element_id) = slot.key.0.last()? else {
                             return None;
                         };
                         (name.as_ref() == "randomized-element")
@@ -3985,7 +3980,7 @@ mod tests {
             match step {
                 1 => {
                     cx.run_until_parked();
-                    cx.dispatcher
+                    cx.background_executor()
                         .advance_clock(std::time::Duration::from_millis(600));
                     cx.run_until_parked();
                     let hovered = draw_window(window, cx);
@@ -4022,7 +4017,6 @@ mod tests {
     }
 
     #[gpui::test(iterations = 2)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_controls_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config =
             RandomizedElementTreeConfig::controls(rng.random(), 128).with_cached_views(true);
@@ -4066,22 +4060,18 @@ mod tests {
     }
 
     #[gpui::test(iterations = 4)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_updates_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random())
             .with_cached_views(true)
-            .with_deferred_views(false)
             .with_hover_styles(false);
         compare_frames(config, FrameDriver::CachedUpdates, &mut rng, cx);
     }
 
-    // Keep the strict case reproducible. The existing range cache can replay
-    // stale deferred dispatch IDs (seed 2), old group-hover opacity (7) or
-    // lose output across visibility (16).
-    // Run against frame records with --ignored; compare every frame, not just
-    // the settled result after a compensating refresh.
+    // Covers visibility toggles (seeds 2, 16) and root-clipping group-hover changes
+    // (seed 7) with cached views enabled. (Step 24 `Scroll` teleporting the pointer onto
+    // an un-notified cached `.hover(...)` element, e.g. seed 33, still shares the
+    // pre-existing hover-without-mousemove limitation below.)
     #[gpui::test(seeds(2, 7, 16))]
-    #[ignore = "existing cached view replay diverges from a forced refresh"]
     fn cached_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random()).with_cached_views(true);
         compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
@@ -4145,7 +4135,6 @@ mod tests {
         let mut reference = cx.new_app();
         let mut apps = [cx, &mut reference];
         let windows = apps.each_mut().map(|cx| {
-            explicit_frames(cx);
             let window = cx.open_window(WINDOW_SIZE, move |_, cx| {
                 RandomizedElementTree::new_with_config(config, cx)
             });
@@ -4163,12 +4152,12 @@ mod tests {
         let initial = [0, 1].map(|i| observe_frame(apps[i], windows[i].0, i == 1));
         assert_eq!(initial[0], initial[1], "initial frame for {config:?}");
         for step in 0..steps {
-            // Both apps share the deterministic dispatcher. Advance it once
+            // Both apps share the deterministic scheduler. Advance it once
             // after hover entry, before either window handles the next press.
             if config.paint == TreePaint::Controls && step == 2 {
                 apps[0].run_until_parked();
                 apps[0]
-                    .dispatcher
+                    .background_executor()
                     .advance_clock(std::time::Duration::from_millis(600));
                 apps[0].run_until_parked();
                 let [hovered, refreshed] =
@@ -4258,7 +4247,7 @@ mod tests {
                     "stale frame at step {step}, {change:?}, {config:?}: {:?} vs {:?}; \
                      first differing indices: quad {:?}, shadow {:?}, underline {:?}, path {:?}, \
                      sprite {:?}, hitbox {:?}, dispatch {:?}, tabs {:?}; focus {:?} vs {:?}, \
-                     listeners {} vs {}; element IDs match: {}; deferred hitboxes {:?}, cursors {:?}, \
+                     listeners {} vs {}; element IDs match: {}; cursors {:?}, \
                      tooltips {:?}, input handlers {:?}, images {:?}",
                     actual.0.counts,
                     expected.0.counts,
@@ -4275,10 +4264,6 @@ mod tests {
                     actual.0.frame.mouse_listeners,
                     expected.0.frame.mouse_listeners,
                     actual.0.element_ids == expected.0.element_ids,
-                    (
-                        &actual.0.frame.deferred_hitboxes,
-                        &expected.0.frame.deferred_hitboxes,
-                    ),
                     first_diff(
                         &actual.0.frame.cursor_styles,
                         &expected.0.frame.cursor_styles,
@@ -4308,7 +4293,6 @@ mod tests {
     }
 
     #[gpui::test(iterations = 2)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_entities_match_rebuilding_layout(mut rng: StdRng, cx: &mut TestAppContext) {
         compare_layout_cache(&mut rng, cx, true);
     }
@@ -4350,7 +4334,10 @@ mod tests {
                         root.update(cx, |tree, cx| tree.apply_mutation(mutation, cx));
                     }
                     60..68 => root.update(cx, |tree, cx| tree.churn_element_ids(cx)),
-                    68..76 => cx.simulate_window_resize(*window, window_size),
+                    68..76 => cx
+                        .platform()
+                        .expect_window(*window)
+                        .simulate_resize(window_size),
                     76..82 => cx
                         .update_window(*window, |_, window, _| window.set_rem_size(rem_size))
                         .expect("window should remain open"),
@@ -4433,8 +4420,9 @@ mod tests {
     fn snapshot_with_hitboxes(window: &Window) -> (SceneSnapshot, Vec<HitboxSnapshot>) {
         let hitboxes = window
             .rendered_frame
-            .hitboxes
-            .iter()
+            .records
+            .hitboxes()
+            .into_iter()
             .map(|hitbox| (hitbox.bounds, hitbox.content_mask, hitbox.behavior))
             .collect();
         (SceneSnapshot::from_window(window), hitboxes)

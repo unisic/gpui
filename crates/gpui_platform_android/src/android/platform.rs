@@ -35,10 +35,10 @@
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
-    GestureTuning, Keymap, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState,
-    WindowAppearance, WindowParams,
+    Action, ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle,
+    ForegroundExecutor, GestureTuning, Keymap, MenuItem, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
+    ScrollPhysics, Task, ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_renderer_wgpu::CosmicTextSystem;
 use parking_lot::Mutex;
@@ -47,8 +47,8 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -71,18 +71,12 @@ pub struct AndroidClipboard {
 }
 
 impl AndroidClipboard {
+    /// The fallback copy, for when the system clipboard cannot be reached.
     pub fn read(&self) -> Option<String> {
-        match crate::packages::clipboard::get_text() {
-            Ok(text) => return text,
-            Err(e) => log::warn!("clipboard read: {e}"),
-        }
         self.contents.clone()
     }
 
     pub fn write(&mut self, text: String) {
-        if let Err(e) = crate::packages::clipboard::set_text(&text) {
-            log::warn!("clipboard write: {e}");
-        }
         self.contents = Some(text);
     }
 
@@ -169,7 +163,6 @@ struct AndroidPlatformState {
 
     /// Whether the platform is running headless (no real surface).
     headless: bool,
-
 }
 
 // SAFETY: `AndroidPlatformState` is only ever accessed while holding the
@@ -524,22 +517,33 @@ impl AndroidPlatform {
     /// Deliver URLs from an implicit or explicit intent.
     pub fn deliver_open_urls(&self, urls: Vec<String>) {
         log::debug!("AndroidPlatform: delivering {} URL(s)", urls.len());
-        if let Some(cb) = self.state.lock().open_urls_callback.as_mut() {
-            cb(urls);
+        // Each callback runs outside the mutex, as in `quit`, so it may call back into the
+        // platform. One registered while it ran wins over the one put back.
+        let callback = self.state.lock().open_urls_callback.take();
+        if let Some(mut callback) = callback {
+            callback(urls);
+            self.state.lock().open_urls_callback.get_or_insert(callback);
         }
     }
 
     /// Notify the platform that the keyboard layout has changed.
     pub fn notify_keyboard_layout_change(&self) {
-        if let Some(cb) = self.state.lock().keyboard_layout_callback.as_mut() {
-            cb();
+        let callback = self.state.lock().keyboard_layout_callback.take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.state
+                .lock()
+                .keyboard_layout_callback
+                .get_or_insert(callback);
         }
     }
 
     /// Deliver a "reopen" event (app tapped in recents while already running).
     pub fn deliver_reopen(&self) {
-        if let Some(cb) = self.state.lock().reopen_callback.as_mut() {
-            cb();
+        let callback = self.state.lock().reopen_callback.take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.state.lock().reopen_callback.get_or_insert(callback);
         }
     }
 
@@ -630,12 +634,22 @@ impl AndroidPlatform {
 
     /// Write `text` to the clipboard.
     pub fn write_to_clipboard(&self, text: String) {
+        // JNI runs outside the mutex: the Java side may block on the main looper.
+        if let Err(e) = crate::packages::clipboard::set_text(&text) {
+            log::warn!("clipboard write: {e}");
+        }
         self.state.lock().clipboard.write(text);
     }
 
     /// Read the current clipboard contents.
     pub fn read_from_clipboard(&self) -> Option<String> {
-        self.state.lock().clipboard.read()
+        match crate::packages::clipboard::get_text() {
+            Ok(text) => text,
+            Err(e) => {
+                log::warn!("clipboard read: {e}");
+                self.state.lock().clipboard.read()
+            }
+        }
     }
 
     // ── credential store ──────────────────────────────────────────────────────
@@ -916,18 +930,6 @@ impl Platform for AndroidPlatform {
         self.state.lock().is_active = true;
     }
 
-    fn hide(&self) {
-        // No-op: Android apps don't "hide" in the macOS sense.
-    }
-
-    fn hide_other_apps(&self) {
-        // No-op: not applicable on Android.
-    }
-
-    fn unhide_other_apps(&self) {
-        // No-op: not applicable on Android.
-    }
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         let state = self.state.lock();
         state
@@ -1078,16 +1080,16 @@ impl Platform for AndroidPlatform {
         // No-op.
     }
 
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        // No-op.
-    }
-
     fn thermal_state(&self) -> ThermalState {
         ThermalState::Nominal
     }
 
     fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {
         // `thermal_state` is always `Nominal`, so there is no change to report.
+    }
+
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
@@ -1113,19 +1115,12 @@ impl Platform for AndroidPlatform {
         true
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.state
-            .lock()
-            .clipboard
-            .read()
-            .map(ClipboardItem::new_string)
+    fn read_clipboard(&self, _kind: ClipboardKind) -> Option<ClipboardItem> {
+        AndroidPlatform::read_from_clipboard(self).map(ClipboardItem::new_string)
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.state
-            .lock()
-            .clipboard
-            .write(item.text().unwrap_or_default());
+    fn write_clipboard(&self, _kind: ClipboardKind, item: ClipboardItem) {
+        AndroidPlatform::write_to_clipboard(self, item.text().unwrap_or_default());
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1219,15 +1214,6 @@ impl Platform for SharedPlatform {
     fn activate(&self, ignoring_other_apps: bool) {
         <AndroidPlatform as Platform>::activate(&self.0, ignoring_other_apps)
     }
-    fn hide(&self) {
-        <AndroidPlatform as Platform>::hide(&self.0)
-    }
-    fn hide_other_apps(&self) {
-        <AndroidPlatform as Platform>::hide_other_apps(&self.0)
-    }
-    fn unhide_other_apps(&self) {
-        <AndroidPlatform as Platform>::unhide_other_apps(&self.0)
-    }
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         <AndroidPlatform as Platform>::displays(&self.0)
     }
@@ -1305,14 +1291,14 @@ impl Platform for SharedPlatform {
     fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
         <AndroidPlatform as Platform>::on_will_open_app_menu(&self.0, callback)
     }
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        <AndroidPlatform as Platform>::on_validate_app_menu_command(&self.0, callback)
-    }
     fn thermal_state(&self) -> ThermalState {
         <AndroidPlatform as Platform>::thermal_state(&self.0)
     }
     fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>) {
         <AndroidPlatform as Platform>::on_thermal_state_change(&self.0, callback)
+    }
+    fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
+        <AndroidPlatform as Platform>::prevent_app_nap(&self.0, reason)
     }
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         <AndroidPlatform as Platform>::prevent_idle_sleep(&self.0, reason)
@@ -1329,11 +1315,11 @@ impl Platform for SharedPlatform {
     fn should_auto_hide_scrollbars(&self) -> bool {
         <AndroidPlatform as Platform>::should_auto_hide_scrollbars(&self.0)
     }
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        <AndroidPlatform as Platform>::write_to_clipboard(&self.0, item)
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        <AndroidPlatform as Platform>::write_clipboard(&self.0, kind, item)
     }
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        <AndroidPlatform as Platform>::read_from_clipboard(&self.0)
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        <AndroidPlatform as Platform>::read_clipboard(&self.0, kind)
     }
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
         <AndroidPlatform as Platform>::write_credentials(&self.0, url, username, password)
@@ -1459,10 +1445,11 @@ mod tests {
     #[test]
     fn credentials_missing_returns_none() {
         let p = headless();
-        assert!(p
-            .read_credentials("no-such-service", "user")
-            .unwrap()
-            .is_none());
+        assert!(
+            p.read_credentials("no-such-service", "user")
+                .unwrap()
+                .is_none()
+        );
     }
 
     // ── misc platform queries ─────────────────────────────────────────────────

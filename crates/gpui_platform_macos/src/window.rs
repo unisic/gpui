@@ -16,8 +16,8 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
-    WindowVisibility, point, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
+    px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -158,6 +158,10 @@ unsafe fn build_classes() {
             );
             decl.add_method(
                 sel!(pressureChangeWithEvent:),
+                handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(mouseEntered:),
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
             );
             decl.add_method(
@@ -678,6 +682,8 @@ struct MacWindowState {
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
+    hovered: bool,
+    hover_callback: Option<Box<dyn FnMut(bool)>>,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     // `None` until a callback is registered, so notifications during
     // construction are not queued for delivery to a callback registered later.
@@ -1217,6 +1223,8 @@ impl MacWindow {
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
+                    hovered: false,
+                    hover_callback: None,
                     visibility_callback: None,
                     last_visibility: None,
                     resize_callback: None,
@@ -1344,6 +1352,7 @@ impl MacWindow {
             // SAFETY: This is the live GPUIView (an NSView subclass) added to the
             // content view above, and window creation runs on the main thread.
             let tracking_view = &*native_view.cast::<NSView>();
+            add_mouse_tracking_area(tracking_view);
 
             match kind {
                 WindowKind::Normal | WindowKind::Floating => {
@@ -1354,7 +1363,6 @@ impl MacWindow {
                     } else {
                         let _: () = msg_send![native_window, setLevel: NSNormalWindowLevel];
                         let _: () = msg_send![native_window, setAcceptsMouseMovedEvents: Bool::NO];
-                        add_mouse_tracking_area(tracking_view);
                     }
 
                     if let Some(tabbing_identifier) = tabbing_identifier {
@@ -1367,8 +1375,6 @@ impl MacWindow {
                 // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
                 // for exhaustiveness.
                 WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
-                    add_mouse_tracking_area(tracking_view);
-
                     let _: () = msg_send![native_window, setLevel: NSPopUpWindowLevel];
                     // A panel hides whenever its app is not the active one: an overlay (the
                     // recording frame, an on-screen display) stays up while another app is used.
@@ -1550,6 +1556,7 @@ impl Drop for MacWindow {
         // A delivery task queued by `report_visibility` may still run after the
         // GPUI window is gone; without a callback it has nothing to notify.
         this.visibility_callback.take();
+        this.hover_callback.take();
         this.foreground_executor
             .spawn(async move {
                 unsafe {
@@ -1567,7 +1574,9 @@ impl Drop for MacWindow {
 /// Lets the pointer through `state`'s window unless it is over its input region.
 fn pass_pointer(state: &Mutex<MacWindowState>) {
     let lock = state.lock();
-    let Some(region) = &lock.input_region else { return };
+    let Some(region) = &lock.input_region else {
+        return;
+    };
     let window = lock.native_window;
     unsafe {
         let at: NSPoint = msg_send![class!(NSEvent), mouseLocation];
@@ -2074,9 +2083,8 @@ impl PlatformWindow for MacWindow {
         visibility(&self.0.lock())
     }
 
-    // is_hovered is unused on macOS. See Window::is_window_hovered.
     fn is_hovered(&self) -> bool {
-        false
+        self.0.lock().hovered
     }
 
     fn set_title(&mut self, title: &str) {
@@ -2239,7 +2247,8 @@ impl PlatformWindow for MacWindow {
                 let _: () = msg_send![window, orderFront: ptr::null_mut::<AnyObject>()];
             } else {
                 let behavior: NSWindowAnimationBehavior = msg_send![window, animationBehavior];
-                let _: () = msg_send![window, setAnimationBehavior: NSWindowAnimationBehavior::None];
+                let _: () =
+                    msg_send![window, setAnimationBehavior: NSWindowAnimationBehavior::None];
                 let _: () = msg_send![window, orderOut: ptr::null_mut::<AnyObject>()];
                 let _: () = msg_send![window, setAnimationBehavior: behavior];
             }
@@ -2394,7 +2403,9 @@ impl PlatformWindow for MacWindow {
         state.visibility_callback = Some(callback);
     }
 
-    fn on_hover_status_change(&self, _: Box<dyn FnMut(bool)>) {}
+    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.0.lock().hover_callback = Some(callback);
+    }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
         self.0.as_ref().lock().resize_callback = Some(callback);
@@ -2414,9 +2425,6 @@ impl PlatformWindow for MacWindow {
 
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
         self.0.as_ref().lock().close_callback = Some(callback);
-    }
-
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
@@ -2563,7 +2571,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
-        None
+        Some(self.0.lock().renderer.gpu_specs())
     }
 
     fn debug_state(&self) -> serde_json::Value {
@@ -3093,8 +3101,6 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
             CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],
             CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
-            CursorStyle::ResizeLeftRight => msg_send![class!(NSCursor), resizeLeftRightCursor],
-            CursorStyle::ResizeUpDown => msg_send![class!(NSCursor), resizeUpDownCursor],
             CursorStyle::ResizeLeft => msg_send![class!(NSCursor), resizeLeftCursor],
             CursorStyle::ResizeRight => msg_send![class!(NSCursor), resizeRightCursor],
             CursorStyle::ResizeColumn => msg_send![class!(NSCursor), resizeLeftRightCursor],
@@ -3104,6 +3110,12 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
 
             // Undocumented, private class methods:
             // https://stackoverflow.com/questions/27242353/cocoa-predefined-resize-mouse-cursor
+            CursorStyle::ResizeLeftRight => {
+                msg_send![class!(NSCursor), _windowResizeEastWestCursor]
+            }
+            CursorStyle::ResizeUpDown => {
+                msg_send![class!(NSCursor), _windowResizeNorthSouthCursor]
+            }
             CursorStyle::ResizeUpLeftDownRight => {
                 msg_send![class!(NSCursor), _windowResizeNorthWestSouthEastCursor]
             }
@@ -3397,6 +3409,31 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     let mut lock = window_state.as_ref().lock();
     let window_height = lock.content_size().height;
     let native_event_type: NSEventType = unsafe { msg_send![native_event, type] };
+    if matches!(
+        native_event_type,
+        NSEventType::MouseEntered | NSEventType::MouseExited
+    ) {
+        let hovered = native_event_type == NSEventType::MouseEntered;
+        if lock.hovered != hovered {
+            lock.hovered = hovered;
+            let state = weak_window_state.clone();
+            lock.foreground_executor
+                .spawn(async move {
+                    let Some(state) = state.upgrade() else {
+                        return;
+                    };
+                    let callback = state.lock().hover_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback(hovered);
+                        state.lock().hover_callback.get_or_insert(callback);
+                    }
+                })
+                .detach();
+        }
+        if hovered {
+            return;
+        }
+    }
     match native_event_type {
         NSEventType::LeftMouseDown => {
             // AppKit owns `native_event` for the callback; retain it so the drag session can still

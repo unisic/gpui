@@ -1,4 +1,6 @@
-use crate::{Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, point, seal::Sealed};
+use crate::{
+    Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, Size, point, seal::Sealed,
+};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
 
@@ -688,6 +690,8 @@ pub enum ScrollDelta {
     Pixels(Point<Pixels>),
     /// An inexact scroll delta in lines.
     Lines(Point<f32>),
+    /// An inexact scroll delta in viewport pages.
+    Pages(Point<f32>),
 }
 
 impl Default for ScrollDelta {
@@ -739,21 +743,29 @@ impl ScrollDelta {
         match self {
             ScrollDelta::Pixels(_) => true,
             ScrollDelta::Lines(_) => false,
+            ScrollDelta::Pages(_) => false,
         }
     }
 
     /// Converts this scroll event into exact pixels.
-    pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> {
+    /// Page deltas use `viewport_size` for the page width and height.
+    pub fn pixel_delta(&self, line_height: Pixels, viewport_size: Size<Pixels>) -> Point<Pixels> {
         match self {
             ScrollDelta::Pixels(delta) => *delta,
             ScrollDelta::Lines(delta) => point(line_height * delta.x, line_height * delta.y),
+            ScrollDelta::Pages(delta) => point(
+                viewport_size.width * delta.x,
+                viewport_size.height * delta.y,
+            ),
         }
     }
 
-    /// Combines two scroll deltas into one.
-    /// If the signs of the deltas are the same (both positive or both negative),
-    /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta.
+    /// Adds same-sign deltas per axis, keeping only the newer value on a sign change.
+    /// If the units differ, returns `other`.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `pixel_delta` and apply each scroll event individually instead"
+    )]
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
         match (self, other) {
             (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
@@ -788,7 +800,25 @@ impl ScrollDelta {
                 ScrollDelta::Lines(point(x, y))
             }
 
-            _ => other,
+            (ScrollDelta::Pages(a), ScrollDelta::Pages(b)) => {
+                let x = if a.x.signum() == b.x.signum() {
+                    a.x + b.x
+                } else {
+                    b.x
+                };
+
+                let y = if a.y.signum() == b.y.signum() {
+                    a.y + b.y
+                } else {
+                    b.y
+                };
+
+                ScrollDelta::Pages(point(x, y))
+            }
+
+            (ScrollDelta::Pixels(_), ScrollDelta::Lines(_) | ScrollDelta::Pages(_))
+            | (ScrollDelta::Lines(_), ScrollDelta::Pixels(_) | ScrollDelta::Pages(_))
+            | (ScrollDelta::Pages(_), ScrollDelta::Pixels(_) | ScrollDelta::Lines(_)) => other,
         }
     }
 }
@@ -1124,8 +1154,8 @@ impl PlatformInput {
 mod test {
 
     use crate::{
-        self as gpui, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyBinding, Keystroke, Modifiers, ParentElement, Render, TestAppContext, Window, div,
+        self as gpui, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding, Keystroke,
+        Modifiers, ParentElement, Render, TestAppContext, Window, div,
     };
 
     struct TestView {
@@ -1160,15 +1190,10 @@ mod test {
 
     #[gpui::test]
     fn test_on_events(cx: &mut TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window_sync(Default::default(), |_, cx| {
-                cx.new(|cx| TestView {
-                    saw_key_down: false,
-                    saw_action: false,
-                    focus_handle: cx.focus_handle(),
-                })
-            })
-            .unwrap()
+        let window = cx.add_window(|_, cx| TestView {
+            saw_key_down: false,
+            saw_action: false,
+            focus_handle: cx.focus_handle(),
         });
 
         cx.update(|cx| {
@@ -1197,7 +1222,7 @@ mod test {
     fn test_multi_modifier_gesture_does_not_dispatch_standalone_modifier_binding(
         cx: &mut TestAppContext,
     ) {
-        let (test_view, cx) = cx.add_window_view(|_, cx| TestView {
+        let (test_view, ref mut cx) = cx.add_window_view(|_, cx| TestView {
             saw_key_down: false,
             saw_action: false,
             focus_handle: cx.focus_handle(),

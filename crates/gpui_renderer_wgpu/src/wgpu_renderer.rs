@@ -2267,6 +2267,27 @@ impl WgpuRenderer {
         Ok(())
     }
 
+    /// Gives a renderer after [`unconfigure_surface`](Self::unconfigure_surface) a new
+    /// surface for the same `window`, set up as the old one was. Does nothing otherwise.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn restore_surface<W: HasWindowHandle>(&mut self, window: &W) -> anyhow::Result<()> {
+        if !matches!(self.state, RendererState::Unconfigured { .. }) {
+            return Ok(());
+        }
+        let config = WgpuSurfaceConfig {
+            size: Size {
+                width: DevicePixels(self.surface_config.width as i32),
+                height: DevicePixels(self.surface_config.height as i32),
+            },
+            transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
+            preferred_present_mode: Some(self.surface_config.present_mode),
+        };
+        let context = self.context.clone().context("no GPU context")?;
+        let context = context.borrow();
+        let context = context.as_ref().context("the GPU context is lost")?;
+        self.replace_surface(window, config, &context.instance)
+    }
+
     pub fn destroy(&mut self) {
         // Release surface-bound GPU resources eagerly so the underlying native
         // window can be destroyed before the renderer itself is dropped.

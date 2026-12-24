@@ -90,6 +90,18 @@ impl rwh::HasDisplayHandle for RawWindow {
     }
 }
 
+fn raw_window(surface: &wl_surface::WlSurface) -> RawWindow {
+    RawWindow {
+        window: surface.id().as_ptr().cast::<c_void>(),
+        display: surface
+            .backend()
+            .upgrade()
+            .unwrap()
+            .display_ptr()
+            .cast::<c_void>(),
+    }
+}
+
 #[derive(Debug)]
 struct InProgressConfigure {
     size: Option<Size<Pixels>>,
@@ -640,15 +652,7 @@ impl WaylandWindowState {
                 .map(|dimension| px(f32::from(dimension).max(1.0)));
         }
         let renderer = {
-            let raw_window = RawWindow {
-                window: surface.id().as_ptr().cast::<c_void>(),
-                display: surface
-                    .backend()
-                    .upgrade()
-                    .unwrap()
-                    .display_ptr()
-                    .cast::<c_void>(),
-            };
+            let raw_window = raw_window(&surface);
             let config = WgpuSurfaceConfig {
                 size: Size {
                     width: DevicePixels(f32::from(bounds.size.width) as i32),
@@ -2023,11 +2027,21 @@ impl PlatformWindow for WaylandWindow {
             state.pending_frame_callback = None;
             state.surface.attach(None, 0, 0);
             state.surface.commit();
+            // EGL's next swap waits for the frame callback of its last one, which a
+            // compositor may never send for an unmapped surface (niri): that wait ends
+            // only with the EGL surface.
+            if let Some(renderer) = &mut state.renderer {
+                renderer.unconfigure_surface();
+            }
             drop(state);
             self.0.frame_loop.set(FrameLoop::Unconfigured);
             return;
         }
         let was = std::mem::replace(&mut state.shown, Shown::Yes);
+        let raw_window = raw_window(&state.surface);
+        if let Some(Err(err)) = state.renderer.as_mut().map(|r| r.restore_surface(&raw_window)) {
+            log::error!("a new surface for the shown window: {err:#}");
+        }
         if was == Shown::Configured {
             drop(state);
             self.0.frame(None, FrameRequestSource::NativeCallback);
@@ -2146,16 +2160,7 @@ impl PlatformWindow for WaylandWindow {
         };
 
         if renderer.device_lost() {
-            let raw_window = RawWindow {
-                window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
-                display: state
-                    .surface
-                    .backend()
-                    .upgrade()
-                    .unwrap()
-                    .display_ptr()
-                    .cast::<std::ffi::c_void>(),
-            };
+            let raw_window = raw_window(&state.surface);
             match renderer.recover(&raw_window) {
                 Ok(()) => {}
                 Err(err) => {

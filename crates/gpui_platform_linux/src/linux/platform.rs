@@ -60,6 +60,22 @@ const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 const FILE_PICKER_PORTAL_MISSING: &str =
     "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
 
+/// A file dialog that ended without a file. Portals answer `Other` both for a window closed
+/// by its button and for a dialog that never opened (GNOME's without Nautilus); nobody
+/// closes a window within a second of asking for it, so that one is a failure.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn dialog_closed<T>(
+    why: ashpd::desktop::ResponseError,
+    after: Duration,
+) -> anyhow::Result<Option<T>> {
+    match why {
+        ashpd::desktop::ResponseError::Other if after < Duration::from_secs(1) => {
+            Err(anyhow!("this desktop's file chooser portal failed"))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 fn portal_filters(
     filters: &[gpui::PathPromptFilter],
@@ -867,8 +883,10 @@ impl Platform for LinuxPlatform {
                     None => "Open File",
                 };
 
+                let directory = directory.await;
+                let asked = std::time::Instant::now();
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
-                    .current_folder::<PathBuf>(directory.await)
+                    .current_folder::<PathBuf>(directory)
                     .unwrap_or_default()
                     .identifier(identifier.await)
                     .modal(true)
@@ -900,7 +918,7 @@ impl Platform for LinuxPlatform {
                             .filter_map(|uri: url::Url| uri.to_file_path().ok())
                             .collect::<Vec<_>>(),
                     )),
-                    Err(ashpd::Error::Response(_)) => Ok(None),
+                    Err(ashpd::Error::Response(why)) => dialog_closed(why, asked.elapsed()),
                     Err(e) => Err(e.into()),
                 };
                 let _ = done_tx.send(result);
@@ -960,6 +978,7 @@ impl Platform for LinuxPlatform {
                         request_builder = request_builder.current_name(suggested_name.as_str());
                     }
 
+                    let asked = std::time::Instant::now();
                     let request = match request_builder.send().await {
                         Ok(request) => request,
                         Err(err) => {
@@ -980,7 +999,7 @@ impl Platform for LinuxPlatform {
                             .first()
                             .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
                             .and_then(|uri: url::Url| uri.to_file_path().ok())),
-                        Err(ashpd::Error::Response(_)) => Ok(None),
+                        Err(ashpd::Error::Response(why)) => dialog_closed(why, asked.elapsed()),
                         Err(e) => Err(e.into()),
                     };
                     let _ = done_tx.send(result);
@@ -1929,6 +1948,15 @@ mod tests {
         ] {
             assert_eq!(portal_starting_directory(directory, &executor).await, None);
         }
+    }
+
+    #[test]
+    fn only_a_dialog_that_ends_at_once_with_other_is_a_failure() {
+        use ashpd::desktop::ResponseError::{Cancelled, Other};
+        let (at_once, later) = (Duration::from_millis(20), Duration::from_secs(2));
+        assert!(dialog_closed::<()>(Other, at_once).is_err());
+        assert!(matches!(dialog_closed::<()>(Other, later), Ok(None)));
+        assert!(matches!(dialog_closed::<()>(Cancelled, at_once), Ok(None)));
     }
 
     #[test]

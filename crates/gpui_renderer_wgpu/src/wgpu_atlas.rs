@@ -6,11 +6,12 @@ use gpui::{
 };
 use gpui_util::collections::FxHashMap;
 #[cfg(not(target_family = "wasm"))]
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::{borrow::Cow, cell::RefCell, ops, sync::Arc};
 #[cfg(not(target_family = "wasm"))]
 use std::{
     sync::atomic::{AtomicBool, Ordering},
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -45,6 +46,33 @@ struct ReclaimPollState {
     running: bool,
     pending: Option<Arc<AtomicBool>>,
     stopped: bool,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct ReclaimPoll {
+    state: Mutex<ReclaimPollState>,
+    wake: Condvar,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ReclaimPoll {
+    /// Ends the reclaim thread and waits for it. A poll still running when the process exits
+    /// is inside a driver whose exit handlers have already freed its state, and crashes.
+    fn stop(&self) {
+        let thread = {
+            let mut state = self.state.lock();
+            state.stopped = true;
+            state.thread.take()
+        };
+        self.wake.notify_one();
+        if let Some(thread) = thread
+            && thread.join().is_err()
+        {
+            log::error!("the wgpu atlas reclaim thread panicked");
+        }
+    }
 }
 
 pub struct WgpuAtlas {
@@ -55,7 +83,7 @@ pub struct WgpuAtlas {
 #[cfg(not(target_family = "wasm"))]
 impl Drop for WgpuAtlas {
     fn drop(&mut self) {
-        self.state.get_mut().backend.reclaim_poll.lock().stopped = true;
+        self.state.get_mut().backend.reclaim_poll.stop();
     }
 }
 
@@ -75,7 +103,7 @@ struct WgpuAtlasTextures {
     dropped_textures: bool,
     dropped_texture_count: u64,
     #[cfg(not(target_family = "wasm"))]
-    reclaim_poll: Arc<Mutex<ReclaimPollState>>,
+    reclaim_poll: Arc<ReclaimPoll>,
 }
 
 pub struct WgpuTextureInfo {
@@ -102,7 +130,7 @@ impl WgpuAtlas {
             dropped_textures: false,
             dropped_texture_count: 0,
             #[cfg(not(target_family = "wasm"))]
-            reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
+            reclaim_poll: Arc::default(),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         WgpuAtlas {
@@ -144,7 +172,7 @@ impl WgpuAtlas {
     fn schedule_reclaim_poll_with(
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
-        reclaim_poll: Arc<Mutex<ReclaimPollState>>,
+        reclaim_poll: Arc<ReclaimPoll>,
     ) {
         let done = Arc::new(AtomicBool::new(false));
         queue.on_submitted_work_done({
@@ -154,7 +182,7 @@ impl WgpuAtlas {
             }
         });
 
-        let mut state = reclaim_poll.lock();
+        let mut state = reclaim_poll.state.lock();
         if state.stopped {
             return;
         }
@@ -163,16 +191,20 @@ impl WgpuAtlas {
             return;
         }
         state.running = true;
+        // Clearing `running` was the last thing the previous thread did, so this returns at once.
+        if let Some(finished) = state.thread.take() {
+            finished.join().ok();
+        }
         drop(state);
 
-        if let Err(error) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("wgpu-atlas-reclaim".to_owned())
             .spawn({
                 let reclaim_poll = Arc::clone(&reclaim_poll);
                 move || {
                     loop {
                         let mut target_done = {
-                            let mut state = reclaim_poll.lock();
+                            let mut state = reclaim_poll.state.lock();
                             if state.stopped {
                                 state.running = false;
                                 break;
@@ -188,9 +220,13 @@ impl WgpuAtlas {
                             if target_done.load(Ordering::Acquire) {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(delay_ms));
                             {
-                                let mut state = reclaim_poll.lock();
+                                let mut state = reclaim_poll.state.lock();
+                                if !state.stopped {
+                                    reclaim_poll
+                                        .wake
+                                        .wait_for(&mut state, Duration::from_millis(delay_ms));
+                                }
                                 if state.stopped {
                                     state.running = false;
                                     return;
@@ -202,7 +238,7 @@ impl WgpuAtlas {
                                     if target_done.load(Ordering::Acquire) {
                                         break;
                                     }
-                                    let mut state = reclaim_poll.lock();
+                                    let mut state = reclaim_poll.state.lock();
                                     if state.stopped {
                                         state.running = false;
                                         return;
@@ -216,17 +252,19 @@ impl WgpuAtlas {
                                 }
                                 Err(error) => {
                                     log::debug!("wgpu atlas reclaim poll stopped: {error}");
-                                    reclaim_poll.lock().running = false;
+                                    reclaim_poll.state.lock().running = false;
                                     return;
                                 }
                             }
                         }
                     }
                 }
-            })
-        {
-            log::warn!("failed to spawn wgpu atlas reclaim thread: {error}");
-            reclaim_poll.lock().running = false;
+            }) {
+            Ok(thread) => reclaim_poll.state.lock().thread = Some(thread),
+            Err(error) => {
+                log::warn!("failed to spawn wgpu atlas reclaim thread: {error}");
+                reclaim_poll.state.lock().running = false;
+            }
         }
     }
 
@@ -266,8 +304,8 @@ impl WgpuAtlas {
             textures.dropped_textures = false;
             #[cfg(not(target_family = "wasm"))]
             {
-                textures.reclaim_poll.lock().stopped = true;
-                textures.reclaim_poll = Arc::new(Mutex::new(ReclaimPollState::default()));
+                textures.reclaim_poll.stop();
+                textures.reclaim_poll = Arc::default();
             }
         });
     }
@@ -1024,5 +1062,20 @@ mod tests {
         assert!(atlas.take_glyphs_invalidated());
         assert!(!atlas.take_glyphs_invalidated());
         Ok(())
+    }
+
+    #[test]
+    fn stopping_waits_for_the_reclaim_thread() {
+        let poll = ReclaimPoll::default();
+        let ended = Arc::new(AtomicBool::new(false));
+        poll.state.lock().thread = Some(std::thread::spawn({
+            let ended = Arc::clone(&ended);
+            move || {
+                std::thread::sleep(Duration::from_millis(50));
+                ended.store(true, Ordering::Release);
+            }
+        }));
+        poll.stop();
+        assert!(ended.load(Ordering::Acquire));
     }
 }

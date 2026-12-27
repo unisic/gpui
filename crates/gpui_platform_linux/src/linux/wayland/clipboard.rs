@@ -9,7 +9,7 @@ use filedescriptor::Pipe;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
+use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_files, clipboard_image, read_fd_with_timeout};
 use gpui::{
     ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ExternalPaths, Image, ImageFormat,
 };
@@ -214,9 +214,9 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    /// The mime types to offer for `item`: its image's, then text.
+    /// The mime types to offer for `item`: its files', its image's, then text.
     pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
-        let mut types = Vec::new();
+        let mut types: Vec<String> = clipboard_files(item).into_iter().flatten().map(|(mime, _)| mime.to_owned()).collect();
         if let Some(image) = clipboard_image(item) {
             types.push(image.format.mime_type().to_string());
         }
@@ -230,7 +230,9 @@ impl Clipboard {
         let Some(contents) = self.contents.as_ref() else {
             return;
         };
-        if let Some(image) = clipboard_image(contents)
+        if let Some((_, bytes)) = clipboard_files(contents).into_iter().flatten().find(|(mime, _)| *mime == mime_type) {
+            self.send_bytes(fd, bytes);
+        } else if let Some(image) = clipboard_image(contents)
             && image.format.mime_type() == mime_type
         {
             self.send_bytes(fd, image.bytes.clone());
@@ -342,6 +344,16 @@ mod tests {
         assert_eq!(Clipboard::mime_types(&image), [png.format.mime_type()]);
         let text = ClipboardItem::new_string("hello".into());
         assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
+    }
+
+    #[test]
+    fn files_are_offered_as_a_uri_list_and_for_gnome() {
+        let path = std::path::PathBuf::from("/home/a b/ź.mp4");
+        let item = ClipboardItem { entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths([path].into_iter().collect()))] };
+        assert_eq!(Clipboard::mime_types(&item)[..2], ["text/uri-list", "x-special/gnome-copied-files"]);
+        let [(_, list), (_, gnome)] = clipboard_files(&item).unwrap();
+        assert_eq!(list, b"file:///home/a%20b/%C5%BA.mp4\r\n");
+        assert_eq!(gnome, b"copy\nfile:///home/a%20b/%C5%BA.mp4");
     }
 
     #[test]

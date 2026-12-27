@@ -1343,6 +1343,40 @@ pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
     })
 }
 
+/// The clipboard types a file list is offered as, each with its bytes: `text/uri-list` (RFC 2483)
+/// for most file managers, and GNOME's own type, which Nautilus reads to paste a copy.
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn clipboard_files(item: &ClipboardItem) -> Option<[(&'static str, Vec<u8>); 2]> {
+    use std::{fmt::Write as _, os::unix::ffi::OsStrExt as _};
+    let paths = item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
+        _ => None,
+    })?;
+    let uris: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            let mut uri = String::from("file://");
+            for &byte in path.as_os_str().as_bytes() {
+                if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+                    uri.push(byte as char);
+                } else {
+                    let _ = write!(uri, "%{byte:02X}");
+                }
+            }
+            uri
+        })
+        .collect();
+    if uris.is_empty() {
+        return None;
+    }
+    let list = uris.iter().map(|uri| format!("{uri}\r\n")).collect::<String>();
+    let gnome = format!("copy\n{}", uris.join("\n"));
+    Some([
+        ("text/uri-list", list.into_bytes()),
+        ("x-special/gnome-copied-files", gnome.into_bytes()),
+    ])
+}
+
 #[cfg(feature = "wayland")]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
 

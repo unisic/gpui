@@ -46,7 +46,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use crate::linux::platform::clipboard_image;
+use crate::linux::platform::{clipboard_files, clipboard_image};
 use gpui::{ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
@@ -1105,6 +1105,20 @@ impl Clipboard {
         wait: WaitConfig,
     ) -> Result<()> {
         let mut data = Vec::new();
+        if let ClipboardKind::Standard = selection {
+            for (mime, bytes) in clipboard_files(item).into_iter().flatten() {
+                let format = self
+                    .inner
+                    .server
+                    .conn
+                    .intern_atom(false, mime.as_bytes())
+                    .map_err(into_unknown)?
+                    .reply()
+                    .map_err(into_unknown)?
+                    .atom;
+                data.push(ClipboardData { bytes, format });
+            }
+        }
         if let ClipboardKind::Standard = selection
             && let Some(image) = clipboard_image(item)
         {

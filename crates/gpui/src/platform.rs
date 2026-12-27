@@ -1684,7 +1684,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // region: Linux and FreeBSD
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     fn request_decorations(&self, decorations: WindowDecorations);
 
     // endregion: Linux and FreeBSD

@@ -802,7 +802,7 @@ impl PlatformWindow for TestWindow {
         self.0.lock().decorations
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     fn request_decorations(&self, _decorations: crate::WindowDecorations) {}
 
     if_x11! {

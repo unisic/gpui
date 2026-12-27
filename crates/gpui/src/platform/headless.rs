@@ -467,7 +467,7 @@ impl PlatformWindow for HeadlessWindow {
         windows::Win32::Foundation::HWND::default()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     fn request_decorations(&self, _decorations: crate::WindowDecorations) {}
 
     if_x11! {

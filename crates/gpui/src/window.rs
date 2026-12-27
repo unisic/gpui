@@ -2,7 +2,7 @@
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 use crate::WindowDecorations;
 #[cfg(feature = "profiler")]
 use crate::profiler;
@@ -2845,8 +2845,8 @@ impl Window {
         self.platform_window.is_maximized()
     }
 
-    /// Requests a window decoration style on X11 or Wayland.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    /// Requests a window decoration style on X11, Wayland or Windows.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     pub fn request_decorations(&self, decorations: WindowDecorations) {
         self.platform_window.request_decorations(decorations);
     }

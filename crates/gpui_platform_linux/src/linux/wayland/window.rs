@@ -15,7 +15,7 @@ use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
     Proxy,
-    protocol::{wl_callback, wl_output, wl_seat, wl_surface},
+    protocol::{wl_buffer, wl_callback, wl_output, wl_seat, wl_shm, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
@@ -24,6 +24,7 @@ use wayland_protocols::xdg::shell::client::xdg_popup;
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 use wayland_protocols::xdg::shell::client::xdg_surface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self};
+use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1;
 use wayland_protocols::{
     wp::fractional_scale::v1::client::wp_fractional_scale_v1,
     xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
@@ -289,6 +290,12 @@ impl WaylandSurfaceState {
         if let Some(app_id) = params.app_id.as_ref() {
             toplevel.set_app_id(app_id.clone());
         }
+        let icon = crate::linux::window_icon().and_then(|images| {
+            ToplevelIcon::new(globals, &toplevel, images)
+                .inspect_err(|error| log::warn!("window icon: {error:#}"))
+                .ok()
+                .flatten()
+        });
 
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
@@ -329,6 +336,7 @@ impl WaylandSurfaceState {
             toplevel,
             decoration,
             dialog,
+            icon,
         }))
     }
 }
@@ -338,6 +346,75 @@ pub(super) struct WaylandXdgSurfaceState {
     toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     dialog: Option<XdgDialogV1>,
+    icon: Option<ToplevelIcon>,
+}
+
+/// The icon [`crate::set_window_icon`] gave, set on a toplevel through xdg-toplevel-icon, so
+/// the window switcher and the taskbar show it whatever desktop file the app id finds. The
+/// buffers must outlive the icon object, so both live as long as the toplevel.
+struct ToplevelIcon {
+    icon: xdg_toplevel_icon_v1::XdgToplevelIconV1,
+    buffers: Vec<wl_buffer::WlBuffer>,
+}
+
+impl ToplevelIcon {
+    /// `None` when the compositor has no xdg-toplevel-icon.
+    fn new(
+        globals: &Globals,
+        toplevel: &xdg_toplevel::XdgToplevel,
+        images: &[(u32, Vec<u8>)],
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(manager) = globals.toplevel_icon_manager.as_ref() else {
+            return Ok(None);
+        };
+        for (size, bgra) in images {
+            anyhow::ensure!(
+                bgra.len() == *size as usize * *size as usize * 4,
+                "a {size}x{size} image needs {} bytes, not {}",
+                *size as usize * *size as usize * 4,
+                bgra.len()
+            );
+        }
+        let pool = super::client::shm_pool(
+            globals,
+            c"gpui-window-icon",
+            &images
+                .iter()
+                .map(|(_, bgra)| bgra.as_slice())
+                .collect::<Vec<_>>()
+                .concat(),
+        )?;
+        let icon = manager.create_icon(&globals.qh, ());
+        let mut offset = 0;
+        let buffers = images
+            .iter()
+            .map(|(size, bgra)| {
+                let size = *size as i32;
+                let buffer = pool.create_buffer(
+                    offset,
+                    size,
+                    size,
+                    size * 4,
+                    wl_shm::Format::Argb8888,
+                    &globals.qh,
+                    (),
+                );
+                offset += bgra.len() as i32;
+                icon.add_buffer(&buffer, 1);
+                buffer
+            })
+            .collect();
+        pool.destroy();
+        manager.set_icon(toplevel, Some(&icon));
+        Ok(Some(Self { icon, buffers }))
+    }
+
+    fn destroy(&self) {
+        self.icon.destroy();
+        for buffer in &self.buffers {
+            buffer.destroy();
+        }
+    }
 }
 
 pub(super) struct WaylandLayerSurfaceState {
@@ -584,6 +661,7 @@ impl WaylandSurfaceState {
                 toplevel,
                 decoration: _decoration,
                 dialog,
+                icon,
             }) => {
                 // drop the dialog before toplevel so compositor can explicitly unapply it's effects
                 if let Some(dialog) = dialog {
@@ -594,6 +672,10 @@ impl WaylandSurfaceState {
                 // See https://wayland.app/protocols/xdg-shell#xdg_surface:request:destroy
                 toplevel.destroy();
                 xdg_surface.destroy();
+                // After the toplevel, which keeps the icon it was given.
+                if let Some(icon) = icon {
+                    icon.destroy();
+                }
             }
             WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
                 layer_surface.destroy();

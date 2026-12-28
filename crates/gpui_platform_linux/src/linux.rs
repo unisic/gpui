@@ -51,6 +51,23 @@ pub(crate) fn take_next_activation_token() -> Option<String> {
         .take()
 }
 
+/// The icon [`set_window_icon`] gave: square BGRA images and their edge in pixels.
+static WINDOW_ICON: std::sync::OnceLock<Vec<(u32, Vec<u8>)>> = std::sync::OnceLock::new();
+
+/// Gives every window opened from now on this icon, as square images of several sizes: each
+/// is its edge in pixels and its pixels as premultiplied BGRA, row by row. On Wayland it goes
+/// through xdg-toplevel-icon, so window switchers and taskbars show it even when no desktop file
+/// matches the app id, as for a launcher an AppImage manager renamed. The first call wins.
+/// X11 ignores it.
+pub fn set_window_icon(images: Vec<(u32, Vec<u8>)>) {
+    let _ = WINDOW_ICON.set(images);
+}
+
+#[cfg(feature = "wayland")]
+pub(crate) fn window_icon() -> Option<&'static [(u32, Vec<u8>)]> {
+    WINDOW_ICON.get().map(Vec::as_slice)
+}
+
 /// Returns the default platform implementation for the current OS.
 ///
 /// A windowed platform connects to the display server the process environment names, or starts

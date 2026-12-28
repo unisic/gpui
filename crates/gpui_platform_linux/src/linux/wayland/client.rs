@@ -68,6 +68,9 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1;
+use wayland_protocols::xdg::toplevel_icon::v1::client::{
+    xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1,
+};
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
     xdg::dialog::v1::client::xdg_wm_dialog_v1::{self, XdgWmDialogV1},
@@ -264,6 +267,8 @@ pub(crate) struct Globals {
     gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub(super) dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub(super) system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
+    pub(super) toplevel_icon_manager:
+        Option<xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1>,
     pub(super) executor: ForegroundExecutor,
     pub(super) frame_ping: Ping,
 }
@@ -315,6 +320,7 @@ impl Globals {
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+            toplevel_icon_manager: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
             qh,
             frame_ping,
@@ -542,6 +548,24 @@ pub(crate) struct ExternalDrag {
 }
 
 /// The surface showing a [`DragImage`] under the pointer during an outbound drag.
+/// A `wl_shm` pool over a new memfd holding `bytes`. Buffers made from it keep the memory
+/// mapped, so the pool can be destroyed once they exist.
+pub(super) fn shm_pool(
+    globals: &Globals,
+    name: &std::ffi::CStr,
+    bytes: &[u8],
+) -> anyhow::Result<wl_shm_pool::WlShmPool> {
+    // SAFETY: The name is a nul-terminated string and the flags are valid.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    anyhow::ensure!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+    // SAFETY: `fd` was just created and nothing else owns it.
+    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    std::io::Write::write_all(&mut file, bytes)?;
+    Ok(globals
+        .shm
+        .create_pool(file.as_fd(), bytes.len() as i32, &globals.qh, ()))
+}
+
 struct DragIcon {
     surface: wl_surface::WlSurface,
     buffer: wl_buffer::WlBuffer,
@@ -551,16 +575,7 @@ impl DragIcon {
     /// A surface for `image`, still without contents: it gets them in [`Self::show`] once it
     /// has the drag icon role.
     fn new(globals: &Globals, image: &DragImage) -> anyhow::Result<Self> {
-        let size = image.bgra().len();
-        // SAFETY: The name is a nul-terminated string and the flags are valid.
-        let fd = unsafe { libc::memfd_create(c"gpui-drag-icon".as_ptr(), libc::MFD_CLOEXEC) };
-        anyhow::ensure!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
-        // SAFETY: `fd` was just created and nothing else owns it.
-        let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        std::io::Write::write_all(&mut file, image.bgra())?;
-        let pool = globals
-            .shm
-            .create_pool(file.as_fd(), size as i32, &globals.qh, ());
+        let pool = shm_pool(globals, c"gpui-drag-icon", image.bgra())?;
         let buffer = pool.create_buffer(
             0,
             image.width() as i32,
@@ -1799,6 +1814,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
+delegate_noop!(WaylandClientStatePtr: ignore xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1);
+delegate_noop!(WaylandClientStatePtr: ignore xdg_toplevel_icon_v1::XdgToplevelIconV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);

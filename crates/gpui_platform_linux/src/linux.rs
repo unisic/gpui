@@ -60,3 +60,33 @@ pub fn visual_test_platform() -> Rc<dyn gpui::Platform> {
 pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
 }
+
+/// The `PinchEvent::delta` of a step from `previous` to `scale`, both relative
+/// to the start of the gesture. Applications multiply their zoom by `1 + delta`,
+/// so it is a ratio: differences would compound past the scale of the fingers.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn pinch_delta(previous: f32, scale: f32) -> f32 {
+    if previous > 0. {
+        scale / previous - 1.
+    } else {
+        0.
+    }
+}
+
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+mod tests {
+    #[test]
+    fn pinch_steps_multiply_to_the_scale_of_the_gesture() {
+        for target in [2., 0.5_f32] {
+            let mut previous = 1.;
+            let mut zoom = 1.;
+            for step in 1..=10 {
+                let scale = 1. + (target - 1.) * step as f32 / 10.;
+                zoom *= 1. + super::pinch_delta(previous, scale);
+                previous = scale;
+            }
+            assert!((zoom - target).abs() < 1e-5, "{zoom} instead of {target}");
+        }
+        assert_eq!(super::pinch_delta(0., 1.5), 0.);
+    }
+}

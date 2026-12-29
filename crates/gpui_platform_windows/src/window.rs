@@ -695,7 +695,7 @@ impl WindowsWindowInner {
                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
                 // SAFETY: The HWND is live on its owner thread.
                 unsafe { SetWindowPos(this.hwnd, None, 0, 0, 0, 0, flags) }.log_err();
-                this.handle_size_change(true);
+                this.handle_size_change();
             })
             .detach();
     }

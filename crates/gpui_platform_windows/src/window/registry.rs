@@ -200,8 +200,9 @@ impl VsyncWindows {
 
     /// Invalidate each presentable window that requested a frame or just
     /// became presentable. Return whether any window needs the compositor
-    /// clock: an invalidated window may request another frame, and a visible,
-    /// cloaked window can uncloak without a window message.
+    /// clock: an invalidated window may request another frame. A visible, cloaked
+    /// window can uncloak without a window message, so the worker looks at it
+    /// more often than at an idle one, but not on every refresh.
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
@@ -227,6 +228,7 @@ impl VsyncWindows {
             return false;
         }
         let mut needs_vsync = false;
+        let mut cloaked = false;
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
             let shown = is_shown_and_not_minimized(hwnd);
@@ -245,7 +247,7 @@ impl VsyncWindows {
                 .log_err();
             }
             if !presentable {
-                needs_vsync |= shown;
+                cloaked |= shown;
                 window.frame_signal.take();
                 continue;
             }
@@ -264,6 +266,7 @@ impl VsyncWindows {
                 window.frame_requested.store(true, Ordering::Release);
             }
         }
+        worker.watch_cloaked(cloaked);
         needs_vsync
     }
 }

@@ -8,10 +8,14 @@ use parking_lot::{Condvar, Mutex, WaitTimeoutResult};
 
 // Keep checking for device loss and missed native notifications while idle.
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+/// DWM hides a window on another virtual desktop and shows it again without a
+/// window message.
+const CLOAKED_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub(crate) struct VsyncWorker {
     stopped: AtomicBool,
+    cloaked: AtomicBool,
     generation: Mutex<u64>,
     changed: Condvar,
 }
@@ -30,6 +34,19 @@ impl VsyncWorker {
 
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Whether the last scan found a visible window that DWM hides.
+    pub(crate) fn watch_cloaked(&self, cloaked: bool) {
+        self.cloaked.store(cloaked, Ordering::Relaxed);
+    }
+
+    fn idle_interval(&self) -> Duration {
+        if self.cloaked.load(Ordering::Relaxed) {
+            CLOAKED_CHECK_INTERVAL
+        } else {
+            IDLE_CHECK_INTERVAL
+        }
     }
 
     fn check_device(&self, check: impl FnOnce() -> Result<()>) -> Option<u64> {
@@ -89,7 +106,7 @@ impl VsyncWorker {
             };
             active = needs_vsync;
             if !active {
-                self.wait_while_idle(generation, IDLE_CHECK_INTERVAL);
+                self.wait_while_idle(generation, self.idle_interval());
             }
         }
     }
@@ -125,6 +142,24 @@ mod tests {
             },
         );
         assert!(scans.next().is_none());
+    }
+
+    #[test]
+    fn a_cloaked_window_is_polled_instead_of_waiting_for_vsync() {
+        let worker = VsyncWorker::default();
+        let mut scans = 0;
+        worker.run(
+            || panic!("a cloaked window does not need the compositor clock"),
+            || Ok(()),
+            |_, _| {
+                scans += 1;
+                worker.watch_cloaked(true);
+                assert_eq!(worker.idle_interval(), CLOAKED_CHECK_INTERVAL);
+                (scans < 3).then_some(false)
+            },
+        );
+        worker.watch_cloaked(false);
+        assert_eq!(worker.idle_interval(), IDLE_CHECK_INTERVAL);
     }
 
     #[test]

@@ -64,6 +64,7 @@ use gpui::{FrameRequestSource, PlatformFrameSignal};
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, btree_map},
     ffi::c_void,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -289,6 +290,59 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
         // A final output callback can still fire after this returns; it finds
         // no subscribers for this display and does nothing.
         link.stop().log_err();
+    }
+}
+
+/// Idle ticks in a row after which a window leaves the link. Leaving can stop
+/// the link and its thread, so a window that draws every other refresh stays.
+const IDLE_TICKS_BEFORE_LEAVING: u32 = 3;
+
+/// Takes an idle window off the shared `CVDisplayLink`, as
+/// [`gpui_platform_apple::display_link::DisplayLinkFrames`] pauses the view's
+/// link. Kept outside the window lock, so GPUI can wake it from anywhere on
+/// the main thread.
+#[derive(Default)]
+pub(crate) struct LinkIdle {
+    idle_ticks: Cell<u32>,
+    /// GPUI presented or asked for a frame since the current tick began.
+    used: Cell<bool>,
+    left: Cell<bool>,
+}
+
+impl LinkIdle {
+    pub(crate) fn begin_frame(&self) {
+        self.used.set(false);
+    }
+
+    pub(crate) fn did_present(&self) {
+        self.used.set(true);
+    }
+
+    /// Records a frame request. Returns whether the window has to join the link again.
+    pub(crate) fn wake(&self) -> bool {
+        self.used.set(true);
+        self.left.replace(false)
+    }
+
+    /// Ends a tick. Returns whether the window has to leave the link.
+    pub(crate) fn end_frame(&self) -> bool {
+        if self.used.get() {
+            self.idle_ticks.set(0);
+            return false;
+        }
+        self.idle_ticks.set(self.idle_ticks.get() + 1);
+        let leave = self.idle_ticks.get() >= IDLE_TICKS_BEFORE_LEAVING;
+        if leave {
+            self.joined();
+            self.left.set(true);
+        }
+        leave
+    }
+
+    /// The window joined the link, whatever the reason.
+    pub(crate) fn joined(&self) {
+        self.idle_ticks.set(0);
+        self.left.set(false);
     }
 }
 
@@ -593,6 +647,33 @@ mod tests {
             assert_eq!(
                 frame_request_instant(Some(&valid), 2_000, frequency, received_at),
                 received_at,
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_leaves_the_link_after_idle_ticks_and_joins_on_the_next_wake() {
+        let idle = LinkIdle::default();
+        let tick = |used: bool| {
+            idle.begin_frame();
+            if used {
+                idle.did_present();
+            }
+            idle.end_frame()
+        };
+        assert!(!idle.wake(), "a window on the link does not join again");
+        assert_eq!(
+            [tick(false), tick(false), tick(false)],
+            [false, false, true]
+        );
+        assert!(idle.wake());
+        assert!(!idle.wake(), "it joins once");
+
+        idle.joined();
+        for _ in 0..5 {
+            assert!(
+                !tick(false) && !tick(false) && !tick(true),
+                "drawing at a lower rate stays"
             );
         }
     }

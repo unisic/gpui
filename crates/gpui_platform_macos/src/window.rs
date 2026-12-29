@@ -1,5 +1,5 @@
 use crate::{
-    BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
+    BoolExt, LinkIdle, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource,
     drawable_request::{Acquired, DrawableRequest},
     events::platform_input_from_native,
@@ -681,6 +681,7 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
+    link_idle: Rc<LinkIdle>,
     renderer: renderer::Renderer,
     drawable: DrawableRequest,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
@@ -949,6 +950,7 @@ impl MacWindowState {
                     return;
                 };
                 let data = self.native_view.as_ptr() as *mut c_void;
+                self.link_idle.joined();
                 frame_source
                     .get_or_insert_with(|| WindowFrameSource::new(data, step))
                     .start(display_id)
@@ -1222,6 +1224,7 @@ impl MacWindow {
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
+                    link_idle: Rc::default(),
                     renderer,
                     drawable: DrawableRequest::default(),
                     request_frame_callback: None,
@@ -2508,6 +2511,7 @@ impl PlatformWindow for MacWindow {
             }
             result
         } else {
+            this.link_idle.did_present();
             Acquired::Synchronous
         };
         let native_view_layout = native_views::plan_layout(&this, scene);
@@ -2558,11 +2562,41 @@ impl PlatformWindow for MacWindow {
     fn schedule_frame(&self) {
         if let Some(view_link) = &self.2 {
             view_link.wake();
+        } else {
+            let mut state = self.0.lock();
+            if state.link_idle.wake() {
+                state.start_display_link();
+            }
         }
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let view_link = Rc::downgrade(self.2.as_ref()?);
+        let Some(view_link) = &self.2 else {
+            let state = self.0.lock();
+            let link_idle = state.link_idle.clone();
+            let executor = state.foreground_executor.clone();
+            let window_state = Rc::downgrade(&self.0);
+            // GPUI wakes from inside its updates, where the window can be locked.
+            return Some(Rc::new(move || {
+                if !link_idle.wake() {
+                    return;
+                }
+                let window_state = window_state.clone();
+                executor
+                    .spawn(async move {
+                        let Some(window_state) = window_state.upgrade() else {
+                            return;
+                        };
+                        let mut state = window_state.lock();
+                        // A closed window has no source to join with.
+                        if matches!(state.frame_source, FrameSource::DisplayLink(Some(_))) {
+                            state.start_display_link();
+                        }
+                    })
+                    .detach();
+            }));
+        };
+        let view_link = Rc::downgrade(view_link);
         Some(Rc::new(move || {
             if let Some(view_link) = view_link.upgrade() {
                 view_link.wake();
@@ -4079,13 +4113,22 @@ extern "C" fn step(view: *mut c_void) {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let link_idle = lock.link_idle.clone();
         drop(lock);
+        link_idle.begin_frame();
         callback(RequestFrameOptions {
             signal_at,
             signal_source,
             ..Default::default()
         });
-        window_state.lock().request_frame_callback = Some(callback);
+        let mut lock = window_state.lock();
+        lock.request_frame_callback = Some(callback);
+        if let FrameSource::DisplayLink(Some(frame_source)) = &mut lock.frame_source
+            && link_idle.end_frame()
+        {
+            frame_source.stop();
+        }
+        drop(lock);
         native_views::check_pointer_after_frame(&window_state);
     }
 }

@@ -2,6 +2,7 @@ use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
 use crate::linux::{ImeInput, X11ClientStatePtr};
+use calloop::ping::Ping;
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
@@ -28,7 +29,14 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 
-use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
 
@@ -364,6 +372,35 @@ pub(crate) struct X11WindowStatePtr {
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
+    frame_demand: Rc<Cell<FrameDemand>>,
+    frame_ping: Ping,
+}
+
+/// Whether a window's refresh timer has work, so that a window with nothing to draw stops it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FrameDemand {
+    /// Nothing asked for a frame since the last tick began; the timer runs or has yet to start.
+    #[default]
+    Idle,
+    /// The timer stopped; a request has to wake the loop.
+    Parked,
+    Requested,
+}
+
+impl FrameDemand {
+    /// Records a request, returning whether the loop has to be woken for it.
+    fn request(demand: &Cell<Self>) -> bool {
+        demand.replace(Self::Requested) == Self::Parked
+    }
+
+    /// Stops the timer unless a frame was requested, returning whether it stopped.
+    fn park(demand: &Cell<Self>) -> bool {
+        let idle = demand.get() != Self::Requested;
+        if idle {
+            demand.set(Self::Parked);
+        }
+        idle
+    }
 }
 
 impl rwh::HasWindowHandle for RawWindow {
@@ -1018,6 +1055,7 @@ impl X11Window {
         parent_window: Option<X11WindowStatePtr>,
         supports_xinput_gestures: bool,
         is_bgr: bool,
+        frame_ping: Ping,
     ) -> anyhow::Result<Self> {
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
@@ -1042,6 +1080,8 @@ impl X11Window {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
             x_window,
+            frame_demand: Rc::default(),
+            frame_ping,
         };
 
         let state = ptr.state.borrow_mut();
@@ -1307,6 +1347,25 @@ impl X11WindowStatePtr {
 
     pub(super) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
+        self.schedule_frame();
+    }
+
+    pub(super) fn schedule_frame(&self) {
+        if FrameDemand::request(&self.frame_demand) {
+            self.frame_ping.ping();
+        }
+    }
+
+    pub(super) fn needs_frame(&self) -> bool {
+        self.frame_demand.get() == FrameDemand::Requested
+    }
+
+    pub(super) fn begin_frame(&self) {
+        self.frame_demand.set(FrameDemand::Idle);
+    }
+
+    pub(super) fn park(&self) -> bool {
+        FrameDemand::park(&self.frame_demand)
     }
 
     pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
@@ -1527,6 +1586,10 @@ impl X11WindowStatePtr {
 }
 
 impl PlatformWindow for X11Window {
+    fn schedule_frame(&self) {
+        self.0.schedule_frame();
+    }
+
     gpui::if_wayland! {
         fn set_exclusive_zone(&self, _zone: Pixels) {}
 
@@ -2065,6 +2128,7 @@ impl PlatformWindow for X11Window {
             }
 
             inner.redraw_requested = true;
+            self.0.schedule_frame();
             return gpui::DrawOutcome::Presented;
         }
 
@@ -2072,6 +2136,7 @@ impl PlatformWindow for X11Window {
 
         if renderer.needs_redraw() {
             inner.redraw_requested = true;
+            self.0.schedule_frame();
         }
         gpui::DrawOutcome::Presented
     }
@@ -2433,6 +2498,23 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 mod tests {
     use super::*;
     use gpui::size;
+
+    #[test]
+    fn frame_requests_wake_only_a_parked_window() {
+        let demand = Cell::new(FrameDemand::default());
+        assert!(
+            !FrameDemand::request(&demand),
+            "the running timer serves it"
+        );
+        assert!(!FrameDemand::park(&demand), "a request keeps the timer");
+        demand.set(FrameDemand::Idle);
+        assert!(FrameDemand::park(&demand));
+        assert!(FrameDemand::request(&demand));
+        assert!(
+            !FrameDemand::request(&demand),
+            "one wakeup per parked window"
+        );
+    }
 
     #[test]
     fn min_size_hint_is_in_device_pixels() {

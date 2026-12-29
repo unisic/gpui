@@ -2625,7 +2625,12 @@ fn xdnd_enter_atom(
     if flags & 1 != 0 {
         let reply = read_type_list(source);
         let offered = reply.as_ref().and_then(|reply| reply.value32());
-        xdnd_preferred_atom(offered.into_iter().flatten(), uri_list, images, supported_text)
+        xdnd_preferred_atom(
+            offered.into_iter().flatten(),
+            uri_list,
+            images,
+            supported_text,
+        )
     } else {
         xdnd_preferred_atom([first, second, third], uri_list, images, supported_text)
     }
@@ -3428,10 +3433,11 @@ mod tests {
         let inline_target = xdnd_enter_atom(inline.data, uri_list, &[], &supported_text, |_| {
             panic!("inline XdndEnter should not read XdndTypeList");
         });
-        let property_target = xdnd_enter_atom(property.data, uri_list, &[], &supported_text, |window| {
-            assert_eq!(window, source);
-            Some(reply)
-        });
+        let property_target =
+            xdnd_enter_atom(property.data, uri_list, &[], &supported_text, |window| {
+                assert_eq!(window, source);
+                Some(reply)
+            });
         assert_eq!([inline_target, property_target], [uri_list, uri_list]);
     }
 
@@ -3460,7 +3466,10 @@ mod tests {
         let uri_list = 12;
         let png = 30;
         let data = ClientMessageData::from([100, 5 << 24, plain, png, 0]);
-        assert_eq!(xdnd_enter_atom(data, uri_list, &[png], &[plain], |_| None), png);
+        assert_eq!(
+            xdnd_enter_atom(data, uri_list, &[png], &[plain], |_| None),
+            png
+        );
         let data = ClientMessageData::from([100, 5 << 24, png, uri_list, 0]);
         assert_eq!(
             xdnd_enter_atom(data, uri_list, &[png], &[plain], |_| None),

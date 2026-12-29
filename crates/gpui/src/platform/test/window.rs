@@ -806,9 +806,6 @@ impl PlatformWindow for TestWindow {
         self.0.lock().decorations
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn request_decorations(&self, _decorations: crate::WindowDecorations) {}
-
     if_x11! {
         fn map_window(&mut self) -> anyhow::Result<()> {
             Ok(())

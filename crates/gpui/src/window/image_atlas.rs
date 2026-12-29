@@ -63,10 +63,10 @@ fn halve_bgra(bytes: &[u8], frame: Size<DevicePixels>, level: u8) -> Vec<u8> {
                     sums[3] += alpha;
                 }
                 let out = &mut half[(y * half_width + x) * 4..][..4];
-                if sums[3] > 0 {
-                    for channel in 0..3 {
-                        out[channel] = ((sums[channel] + sums[3] / 2) / sums[3]) as u8;
-                    }
+                for channel in 0..3 {
+                    out[channel] = (sums[channel] + sums[3] / 2)
+                        .checked_div(sums[3])
+                        .unwrap_or(0) as u8;
                 }
                 out[3] = ((sums[3] + 2) / 4) as u8;
             }
@@ -385,8 +385,7 @@ impl Window {
                 // halved, down to the first size that still covers the box, so the GPU never
                 // shrinks it by more than 2x.
                 let level = if image.minify
-                    && frame_size.width.0 as i64 * frame_size.height.0 as i64
-                        <= MAX_MINIFIED_PIXELS
+                    && frame_size.width.0 as i64 * frame_size.height.0 as i64 <= MAX_MINIFIED_PIXELS
                 {
                     reduction_level(frame_size, target)
                 } else {

@@ -691,7 +691,8 @@ impl WindowsWindowInner {
                     .border_offset
                     .update(this.hwnd, dpi, this.hide_title_bar.get())
                     .log_err();
-                let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                let flags =
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
                 // SAFETY: The HWND is live on its owner thread.
                 unsafe { SetWindowPos(this.hwnd, None, 0, 0, 0, 0, flags) }.log_err();
                 this.handle_size_change(true);
@@ -1461,7 +1462,9 @@ impl PlatformWindow for WindowsWindow {
 
     fn window_decorations(&self) -> Decorations {
         if self.inner.hide_title_bar.get() {
-            Decorations::Client { tiling: Tiling::default() }
+            Decorations::Client {
+                tiling: Tiling::default(),
+            }
         } else {
             Decorations::Server
         }

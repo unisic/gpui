@@ -1386,7 +1386,10 @@ impl WindowsWindowInner {
         };
         // SAFETY: The receiving HWND is live and position is writable.
         unsafe { ScreenToClient(handle, &mut position).ok().log_err() };
-        if button == MouseButton::Right && self.hide_title_bar.get() && wparam.0 == HTCAPTION as usize {
+        if button == MouseButton::Right
+            && self.hide_title_bar.get()
+            && wparam.0 == HTCAPTION as usize
+        {
             let position = logical_point(
                 position.x as f32,
                 position.y as f32,

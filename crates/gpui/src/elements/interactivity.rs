@@ -1,6 +1,7 @@
 use crate::elements::interactivity::tooltip::{
     ActiveTooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
+use crate::gestures::WHEEL_LINE;
 use crate::{
     Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
     Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource, FileDropEvent,
@@ -12,7 +13,6 @@ use crate::{
     StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
     geometry::PrecisePixels, point, size, window::ElementMouseListener,
 };
-use crate::gestures::WHEEL_LINE;
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -2204,8 +2204,13 @@ impl Interactivity {
                                     .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
                             }
 
-                            let scroll_offset =
-                                self.clamp_scroll_position(bounds, content_size, &style, window, cx);
+                            let scroll_offset = self.clamp_scroll_position(
+                                bounds,
+                                content_size,
+                                &style,
+                                window,
+                                cx,
+                            );
                             let pushed_group =
                                 if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
                                     let contains_mouse = hitbox
@@ -3159,10 +3164,9 @@ impl Interactivity {
                     && hitbox.should_handle_scroll(window)
                 {
                     let wheel = !event.delta.precise();
-                    let mut delta = event.delta.pixel_delta(
-                        if wheel { WHEEL_LINE } else { line_height },
-                        viewport_size,
-                    );
+                    let mut delta = event
+                        .delta
+                        .pixel_delta(if wheel { WHEEL_LINE } else { line_height }, viewport_size);
 
                     if restrict_scroll_to_axis && event.delta.precise() {
                         ongoing_scroll
@@ -6584,8 +6588,8 @@ mod tests {
         cx.run_frame();
         if !delta.precise() {
             // A wheel step glides: let it run to its end.
-            cx.executor().advance_clock(Duration::from_millis(400));
-            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.advance_clock(Duration::from_millis(400));
+            cx.update(|window, cx| window.draw(cx));
         }
         cx.debug_bounds("content").unwrap().origin
     }
@@ -6992,8 +6996,8 @@ mod tests {
             })
             .into();
         let frame = |cx: &mut TestAppContext, ms: u64| {
-            cx.executor().advance_clock(Duration::from_millis(ms));
-            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            cx.advance_clock(Duration::from_millis(ms));
+            cx.update_window(window, |_, window, cx| window.draw(cx))
                 .unwrap();
         };
         let notch = |cx: &mut TestAppContext, y: f32| {

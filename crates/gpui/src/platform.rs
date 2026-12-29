@@ -1678,12 +1678,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // endregion: Windows
 
-    // region: Linux and FreeBSD
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn request_decorations(&self, decorations: WindowDecorations);
-
-    // endregion: Linux and FreeBSD
+    /// Asks for the system's title bar or none. Nothing where the platform has no choice.
+    fn request_decorations(&self, _decorations: WindowDecorations) {}
 
     // region: X11
 

@@ -22,7 +22,6 @@ pub use style::DebugBelow;
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::WindowDecorations;
 #[cfg(feature = "profiler")]
 use crate::profiler;
@@ -1791,7 +1790,6 @@ impl Window {
             cx.background_executor().now(),
         )));
 
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
         platform_window.set_background_appearance(window_background);
@@ -2800,8 +2798,7 @@ impl Window {
         self.platform_window.is_maximized()
     }
 
-    /// Requests a window decoration style on X11 or Wayland.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    /// Requests a window decoration style on X11, Wayland or Windows.
     pub fn request_decorations(&self, decorations: WindowDecorations) {
         self.platform_window.request_decorations(decorations);
     }
@@ -4954,11 +4951,13 @@ impl Window {
     }
 
     fn scale_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
-        self.paint_scale.map_or(bounds, |scale| scale.bounds(bounds))
+        self.paint_scale
+            .map_or(bounds, |scale| scale.bounds(bounds))
     }
 
     fn scale_length(&self, length: Pixels) -> Pixels {
-        self.paint_scale.map_or(length, |scale| length * scale.scale)
+        self.paint_scale
+            .map_or(length, |scale| length * scale.scale)
     }
 
     fn scale_corners(&self, corners: Corners<Pixels>) -> Corners<Pixels> {
@@ -6685,7 +6684,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::EnteredData { position, data } => {
-                    self.mouse_position = position;
+                    self.pointer.move_to(position);
                     cx.enter_platform_data_drag(position, data);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
@@ -13906,7 +13905,7 @@ mod inspector_tests {
 
         let window = cx.add_window(|_, _| Scaled);
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let factor = window.scale_factor();
             let edges = |quad: &Quad| {
                 let b = quad.bounds;

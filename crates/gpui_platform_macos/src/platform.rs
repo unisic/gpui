@@ -957,9 +957,6 @@ impl Platform for MacPlatform {
                 if let Some(title) = options.title {
                     panel.setMessage(Some(&NSString::from_str(title.as_str())));
                 }
-                if let Some(directory) = options.directory {
-                    panel.setDirectoryURL(NSURL::from_directory_path(&directory).as_deref());
-                }
 
                 panel.beginWithCompletionHandler(&handler);
             })

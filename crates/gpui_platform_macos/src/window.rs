@@ -1578,7 +1578,9 @@ impl Drop for MacWindow {
 /// Lets the pointer through `state`'s window unless it is over its input region.
 fn pass_pointer(state: &Mutex<MacWindowState>) {
     let lock = state.lock();
-    let Some(region) = &lock.input_region else { return };
+    let Some(region) = &lock.input_region else {
+        return;
+    };
     let window = lock.native_window;
     unsafe {
         let at: NSPoint = msg_send![class!(NSEvent), mouseLocation];
@@ -2249,7 +2251,8 @@ impl PlatformWindow for MacWindow {
                 let _: () = msg_send![window, orderFront: ptr::null_mut::<AnyObject>()];
             } else {
                 let behavior: NSWindowAnimationBehavior = msg_send![window, animationBehavior];
-                let _: () = msg_send![window, setAnimationBehavior: NSWindowAnimationBehavior::None];
+                let _: () =
+                    msg_send![window, setAnimationBehavior: NSWindowAnimationBehavior::None];
                 let _: () = msg_send![window, orderOut: ptr::null_mut::<AnyObject>()];
                 let _: () = msg_send![window, setAnimationBehavior: behavior];
             }

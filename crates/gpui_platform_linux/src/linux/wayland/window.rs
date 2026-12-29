@@ -134,7 +134,6 @@ pub(super) struct WaylandWindowState {
     pub(super) surface: wl_surface::WlSurface,
     title: String,
     app_id: Option<String>,
-    title: Option<String>,
     min_size: Option<Size<Pixels>>,
     shown: Shown,
     appearance: WindowAppearance,
@@ -667,10 +666,6 @@ impl WaylandWindowState {
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
-        let title = options
-            .titlebar
-            .and_then(|titlebar| titlebar.title)
-            .map(|title| title.to_string());
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
@@ -692,7 +687,6 @@ impl WaylandWindowState {
             surface,
             title: title.to_string(),
             app_id: options.app_id,
-            title,
             min_size: options.window_min_size,
             shown: Shown::Yes,
             kde_blur: None,
@@ -1965,7 +1959,6 @@ impl PlatformWindow for WaylandWindow {
             toplevel.set_title(title.to_string());
             title.clone_into(&mut state.title);
         }
-        state.title = Some(title.to_owned());
     }
 
     fn set_app_id(&mut self, app_id: &str) {
@@ -2038,7 +2031,11 @@ impl PlatformWindow for WaylandWindow {
         }
         let was = std::mem::replace(&mut state.shown, Shown::Yes);
         let raw_window = raw_window(&state.surface);
-        if let Some(Err(err)) = state.renderer.as_mut().map(|r| r.restore_surface(&raw_window)) {
+        if let Some(Err(err)) = state
+            .renderer
+            .as_mut()
+            .map(|r| r.restore_surface(&raw_window))
+        {
             log::error!("a new surface for the shown window: {err:#}");
         }
         if was == Shown::Configured {
@@ -2049,8 +2046,8 @@ impl PlatformWindow for WaylandWindow {
             // the configure this commit asks for starts the frame loop as the first did.
             // ponytail: a configure sent before the unmap and read after this passes for
             // that one; sync with the compositor here if a hide is ever undone at once.
-            if let Some(title) = state.title.clone() {
-                toplevel.set_title(title);
+            if !state.title.is_empty() {
+                toplevel.set_title(state.title.clone());
             }
             if let Some(app_id) = state.app_id.clone() {
                 toplevel.set_app_id(app_id);

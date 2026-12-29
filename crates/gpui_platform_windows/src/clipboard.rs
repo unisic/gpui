@@ -19,8 +19,8 @@ use windows::Win32::{
 use windows::core::{Owned, PCWSTR};
 
 use gpui::{
-    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalData, ExternalPaths,
-    Image, ImageDecodeLimits, ImageFormat, MAX_EXTERNAL_IMAGE_BYTES,
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalData,
+    ExternalPaths, Image, ImageDecodeLimits, ImageFormat, MAX_EXTERNAL_IMAGE_BYTES,
 };
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
